@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -259,6 +260,12 @@ func newControlPlane(t *testing.T) *controlPlane {
 	plane.server = httptest.NewServer(mux)
 	t.Cleanup(plane.server.Close)
 	return plane
+}
+
+func (p *controlPlane) heartbeats() []string {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	return slices.Clone(p.statuses)
 }
 
 func (p *controlPlane) lease() map[string]any {
@@ -558,5 +565,95 @@ func TestAgentDrainsAfterRepeatedHostFailures(t *testing.T) {
 	}
 	if plane.statuses[len(plane.statuses)-1] != protocol.StatusOffline {
 		t.Errorf("heartbeats = %v, want offline last", plane.statuses)
+	}
+}
+
+func TestAgentDrainsWhenAVMCannotBeDestroyed(t *testing.T) {
+	plane := newControlPlane(t)
+	plane.claim = func(int) int { return http.StatusCreated }
+	agent, machines := fakeAgent(t, plane)
+	var destroys atomic.Int32
+	machines.Fail = func(call vm.Call) error {
+		if call.Operation == vm.OperationDestroy {
+			destroys.Add(1)
+			return errors.New("lume still lists the machine")
+		}
+		return nil
+	}
+	drain, stopDrain := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() { result <- agent.serve(drain, context.Background()) }()
+
+	deadline := time.Now().Add(20 * time.Second)
+	for !slices.Contains(plane.heartbeats(), protocol.StatusDraining) {
+		if time.Now().After(deadline) {
+			t.Fatal("the agent did not report draining after a vm could not be destroyed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond)
+	select {
+	case err := <-result:
+		t.Fatalf("serve returned %v before the drain signal; it should keep reporting draining", err)
+	default:
+	}
+	stopDrain()
+	if err := <-result; err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+
+	plane.mutex.Lock()
+	defer plane.mutex.Unlock()
+	if plane.claims != 1 {
+		t.Errorf("claimed %d times, want no claim after the vm could not be destroyed", plane.claims)
+	}
+	if !slices.Contains(plane.events, protocol.TypeComplete) {
+		t.Errorf("events = %v, want the verified build still completed", plane.events)
+	}
+	if destroys.Load() < 2 {
+		t.Errorf("destroy attempts = %d, want retries", destroys.Load())
+	}
+}
+
+func TestAgentKeepsClaimingWhenADestroyRetrySucceeds(t *testing.T) {
+	plane := newControlPlane(t)
+	plane.claim = func(count int) int {
+		if count <= 2 {
+			return http.StatusCreated
+		}
+		return http.StatusNoContent
+	}
+	agent, machines := fakeAgent(t, plane)
+	var destroys atomic.Int32
+	machines.Fail = func(call vm.Call) error {
+		if call.Operation == vm.OperationDestroy && destroys.Add(1) == 1 {
+			return errors.New("lume still lists the machine")
+		}
+		return nil
+	}
+	claimed := make(chan struct{})
+	go func() {
+		defer close(claimed)
+		deadline := time.Now().Add(20 * time.Second)
+		for time.Now().Before(deadline) {
+			plane.mutex.Lock()
+			claims := plane.claims
+			plane.mutex.Unlock()
+			if claims >= 3 {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+
+	serveUntil(t, agent, claimed)
+
+	plane.mutex.Lock()
+	defer plane.mutex.Unlock()
+	if plane.claims < 3 {
+		t.Errorf("claimed %d times, want claiming to go on after the retry destroyed the vm", plane.claims)
+	}
+	if live := machines.Live(); len(live) != 0 {
+		t.Errorf("machines left running: %v", live)
 	}
 }

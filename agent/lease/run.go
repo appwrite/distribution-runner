@@ -16,6 +16,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -85,6 +86,8 @@ const (
 	defaultTTL      = 5 * time.Minute
 	minimumExtend   = 10 * time.Millisecond
 	reportTimeout   = 30 * time.Second
+	destroyAttempts = 3
+	destroyBackoff  = 250 * time.Millisecond
 	messageBytes    = 4096
 	resultBytes     = 5 << 20
 	toolchainBytes  = 1024
@@ -118,6 +121,9 @@ type Runner struct {
 	// Interval is how often logs are sent, a second by default. Grace bounds destroying the VM, 2 minutes by default.
 	Interval time.Duration
 	Grace    time.Duration
+
+	mutex       sync.Mutex
+	undestroyed []string
 }
 
 // failure is a run that ended without a build: it becomes a non-zero exit and an optional failed artifact event, or,
@@ -563,15 +569,29 @@ func (e *execution) stage(stage string) {
 	e.reporter.Emit(protocol.Event{Type: protocol.TypeStage, Data: protocol.StageData{Stage: stage}})
 }
 
-// destroy runs with its own bounded context, so a cancelled, timed out or panicking run still removes the VM. It
-// records the VM's occupancy: from created, when its creation started, to the end of its teardown.
+// destroy runs with its own bounded contexts, so a cancelled, timed out or panicking run still removes the VM. It
+// tries destroyAttempts times, backing off between attempts, and records a VM it still cannot remove on the runner,
+// which then refuses more leases. It records the VM's occupancy: from created, when its creation started, to the end
+// of its teardown.
 func (e *execution) destroy(ctx context.Context, machine vm.Machine, created time.Time) {
-	destroying, cancel := context.WithTimeout(context.WithoutCancel(ctx), positive(e.runner.Grace, defaultGrace))
-	defer cancel()
-	if err := e.runner.Layer.Destroy(destroying, machine); err != nil {
-		e.logger.Error("destroying the vm failed", "machine", machine.Name, "error", err)
+	defer func() { e.occupied = time.Since(created) }()
+	backoff := destroyBackoff
+	for attempt := 1; ; attempt++ {
+		destroying, cancel := context.WithTimeout(context.WithoutCancel(ctx), positive(e.runner.Grace, defaultGrace))
+		err := e.runner.Layer.Destroy(destroying, machine)
+		cancel()
+		if err == nil {
+			return
+		}
+		if attempt == destroyAttempts {
+			e.logger.Error("the vm could not be destroyed: the runner stops claiming leases", "machine", machine.Name, "attempts", attempt, "error", err)
+			e.runner.strand(machine.Name)
+			return
+		}
+		e.logger.Warn("destroying the vm failed: retrying", "machine", machine.Name, "attempt", attempt, "error", err)
+		time.Sleep(backoff)
+		backoff *= 2
 	}
-	e.occupied = time.Since(created)
 }
 
 // extend renews the lease every third of its remaining time. It cancels the run when the server cancels the lease,
@@ -773,6 +793,20 @@ func (r *Runner) Sweep(ctx context.Context) error {
 	}
 	failures = append(failures, r.Layer.Sweep(ctx, prefix))
 	return errors.Join(failures...)
+}
+
+// Undestroyed returns the machines this runner failed to destroy. A runner with any must not claim more leases: each
+// may still hold a lease's source and signing inputs, and only Sweep, run once the host is fixed, removes them.
+func (r *Runner) Undestroyed() []string {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	return slices.Clone(r.undestroyed)
+}
+
+func (r *Runner) strand(machine string) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.undestroyed = append(r.undestroyed, machine)
 }
 
 func (r *Runner) logger() *slog.Logger {

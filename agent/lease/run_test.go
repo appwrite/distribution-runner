@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -911,6 +912,58 @@ func TestRunTimeoutReleasesOutputHeldByBackpressure(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the build output stayed blocked on backpressure after the lease timed out")
+	}
+}
+
+func TestRunRetriesDestroyingTheVM(t *testing.T) {
+	h := newHarness(t, func(ctx context.Context, work string, _ map[string]string) error { return Sample(ctx, work) })
+	var attempts atomic.Int32
+	h.fake.Fail = func(call vm.Call) error {
+		if call.Operation == vm.OperationDestroy && attempts.Add(1) == 1 {
+			return errors.New("lume still lists the machine")
+		}
+		return nil
+	}
+
+	if err := h.runner.Run(context.Background(), h.server.lease()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if got := attempts.Load(); got != 2 {
+		t.Errorf("destroy attempts = %d, want 2", got)
+	}
+	if undestroyed := h.runner.Undestroyed(); len(undestroyed) != 0 {
+		t.Errorf("Undestroyed = %v, want none after a retry succeeded", undestroyed)
+	}
+	h.assertDestroyed(t)
+}
+
+func TestRunRecordsAVMItCannotDestroy(t *testing.T) {
+	h := newHarness(t, func(ctx context.Context, work string, _ map[string]string) error { return Sample(ctx, work) })
+	h.fake.Fail = func(call vm.Call) error {
+		if call.Operation == vm.OperationDestroy {
+			return errors.New("lume still lists the machine")
+		}
+		return nil
+	}
+
+	_ = h.runner.Run(context.Background(), h.server.lease())
+
+	var destroys int
+	for _, operation := range h.operations() {
+		if operation == vm.OperationDestroy {
+			destroys++
+		}
+	}
+	if destroys != destroyAttempts {
+		t.Errorf("destroy attempts = %d, want %d", destroys, destroyAttempts)
+	}
+	undestroyed := h.runner.Undestroyed()
+	if len(undestroyed) != 1 || !strings.HasPrefix(undestroyed[0], h.runner.Prefix()) {
+		t.Errorf("Undestroyed = %v, want the lease's machine", undestroyed)
+	}
+	if !strings.Contains(h.logs.String(), "the vm could not be destroyed") {
+		t.Errorf("logs do not report the undestroyed vm:\n%s", h.logs.String())
 	}
 }
 

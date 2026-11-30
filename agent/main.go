@@ -49,8 +49,9 @@ const (
 )
 
 var (
-	errRevoked   = errors.New("the server refused the runner token: remove the state file and enrol again")
-	errUnhealthy = fmt.Errorf("%d leases in a row failed on this host: draining until the host is fixed and the agent restarted", failureLimit)
+	errRevoked     = errors.New("the server refused the runner token: remove the state file and enrol again")
+	errUnhealthy   = fmt.Errorf("%d leases in a row failed on this host: draining until the host is fixed and the agent restarted", failureLimit)
+	errUndestroyed = errors.New("a vm could not be destroyed: draining until the host is fixed and the agent restarted, which sweeps it")
 )
 
 type config struct {
@@ -399,8 +400,9 @@ type agent struct {
 }
 
 // serve heartbeats and runs one claim loop per slot until drain ends, then waits for the leases in flight and
-// reports the runner offline. work stops those leases early. When failureLimit leases in a row fail on the host it
-// stops claiming and reports draining until drain ends; when the server refuses the runner token it returns that.
+// reports the runner offline. work stops those leases early. When failureLimit leases in a row fail on the host, or a
+// VM cannot be destroyed, it stops claiming and reports draining until drain ends; when the server refuses the runner
+// token it returns that.
 func (a *agent) serve(drain context.Context, work context.Context) error {
 	claiming, halt := context.WithCancelCause(drain)
 	defer halt(nil)
@@ -415,7 +417,7 @@ func (a *agent) serve(drain context.Context, work context.Context) error {
 	}
 	slots.Wait()
 	cause := context.Cause(claiming)
-	if errors.Is(cause, errUnhealthy) {
+	if errors.Is(cause, errUnhealthy) || errors.Is(cause, errUndestroyed) {
 		<-drain.Done()
 	}
 	stopBeating()
@@ -485,6 +487,11 @@ func (a *agent) slot(claiming context.Context, work context.Context, slot int) {
 		err = a.runner.Run(work, *claimed)
 		if err != nil {
 			logger.Warn("lease ended without a build", "lease", *claimed, "error", err)
+		}
+		if machines := a.runner.Undestroyed(); len(machines) > 0 {
+			logger.Error("draining", "error", errUndestroyed, "machines", machines)
+			a.halt(errUndestroyed)
+			return
 		}
 		if !lease.Infrastructure(err) {
 			a.failures.Store(0)

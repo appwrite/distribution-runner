@@ -46,7 +46,7 @@ Every VM and scratch directory the agent creates is named for its runner: VMs `d
 
 SIGTERM or SIGINT drains: heartbeats report `draining`, no new lease is claimed, the leases in flight finish, and the last heartbeat reports `offline`. A second signal stops the leases in flight, which destroys their VMs; a third ends the process at once.
 
-Each free slot claims a lease; an empty queue (204) or a failed claim backs off from 2 to 30 seconds. A claim answered 401 (a revoked runner token) stops the agent with exit status 1 once the leases in flight finish. A lease that fails on the host (reason `vm` or `agent`) backs off the same way; three in a row stop claiming, and the agent heartbeats `draining` until it is fixed and restarted, so a broken host does not fail the whole queue.
+Each free slot claims a lease; an empty queue (204) or a failed claim backs off from 2 to 30 seconds. A claim answered 401 (a revoked runner token) stops the agent with exit status 1 once the leases in flight finish. A lease that fails on the host (reason `vm` or `agent`) backs off the same way; three in a row stop claiming, and the agent heartbeats `draining` until it is fixed and restarted, so a broken host does not fail the whole queue. A VM that three attempts cannot destroy stops claiming the same way, since it may still hold a lease's source and signing inputs; the restart's sweep removes it.
 
 Every request has its own deadline: 30 seconds per attempt of a JSON call, 5 minutes per upload chunk and for any response's headers. A lease extension never outlives the lease it extends. Lease expiry times are moved onto the host clock with the response's `Date` header, so host clock skew neither shortens nor stretches a lease.
 
