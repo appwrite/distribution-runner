@@ -519,6 +519,46 @@ func TestReporterCloseReleasesABlockedWriter(t *testing.T) {
 	}
 }
 
+func TestReporterReleaseFreesABlockedWriter(t *testing.T) {
+	server := newFake(t)
+	held := make(chan struct{})
+	server.handle("POST "+leasePath+"/events", func(writer http.ResponseWriter, _ *http.Request) {
+		<-held
+		writer.WriteHeader(http.StatusNoContent)
+	})
+	reporter := NewReporter(server.session(t), time.Hour)
+	lines := 2 * backlogBytes / MaxLineBytes
+
+	written, done := logLines(reporter, lines)
+	time.Sleep(200 * time.Millisecond)
+	if int(written.Load()) >= lines {
+		t.Fatalf("all %d lines were queued while the server held the first batch", lines)
+	}
+	reporter.Release()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Release left the writer blocked")
+	}
+	close(held)
+	reporter.Emit(Event{Type: TypeComplete})
+	if err := reporter.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	received := receivedEvents(t, server)
+	delivered := 0
+	for _, event := range received {
+		delivered += len(event.Lines)
+	}
+	if delivered == 0 || delivered >= lines {
+		t.Errorf("delivered %d lines, want the backlog delivered and the lines past it dropped", delivered)
+	}
+	if last := received[len(received)-1]; last.Type != TypeComplete {
+		t.Errorf("last event = %q, want the event emitted after Release delivered", last.Type)
+	}
+}
+
 func TestReporterCloseLetsASendInFlightFinish(t *testing.T) {
 	server := newFake(t)
 	entered := make(chan struct{})

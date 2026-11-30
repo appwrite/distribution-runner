@@ -212,6 +212,8 @@ func (r *Runner) Run(ctx context.Context, lease protocol.Lease) error {
 
 	ctx, stopTimeout := context.WithTimeoutCause(ctx, timeout(lease), errTimeout)
 	defer stopTimeout()
+	stopReleasing := context.AfterFunc(ctx, reporter.Release)
+	defer stopReleasing()
 
 	reporter.Emit(protocol.Event{Type: protocol.TypeStart})
 	outcome, err := execution.run(ctx)

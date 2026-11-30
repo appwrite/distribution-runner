@@ -28,8 +28,8 @@ const (
 // Reporter queues events and log lines and sends them in order: every interval, as soon as a full request is
 // waiting, and on Flush or Close. A batch that fails transiently stays queued and is resent; one the server
 // rejects outright is dropped and its error returned by Close. While more than backlogBytes wait to be sent, Log
-// blocks, including while those bytes are being sent or resent; past LogLimit it reports one truncation line and
-// drops the rest.
+// blocks, including while those bytes are being sent or resent, until Release or Close; past LogLimit it reports one
+// truncation line and drops the rest.
 type Reporter struct {
 	session *Session
 	wake    chan struct{}
@@ -43,6 +43,7 @@ type Reporter struct {
 	mutex       sync.Mutex
 	drained     *sync.Cond
 	closed      bool
+	released    bool
 	logged      int64
 	truncated   bool
 	pending     []Event
@@ -69,12 +70,12 @@ func NewReporter(session *Session, interval time.Duration) *Reporter {
 }
 
 // Log queues one line of output, folded into pieces of at most MaxLineBytes. It waits while the backlog is full,
-// until a send delivers part of it or the reporter closes; a line that still finds the backlog full once the reporter
-// has closed is dropped.
+// until a send delivers part of it or the reporter is released or closes; a line that still finds the backlog full
+// after that is dropped.
 func (r *Reporter) Log(stream string, line string) {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
-	for !r.truncated && r.backlog() >= backlogBytes && !r.closed {
+	for !r.truncated && r.backlog() >= backlogBytes && !r.closed && !r.released {
 		r.notify()
 		r.drained.Wait()
 	}
@@ -103,6 +104,16 @@ func (r *Reporter) Emit(event Event) {
 	r.pendingSize += eventOverhead
 	r.tailSize = 0
 	r.notify()
+}
+
+// Release stops Log from waiting on a full backlog, waking every writer that waits and dropping the lines that find
+// it full from then on, while events and the backlog are still sent. A lease calls it when it stops, so output nobody
+// waits for any more cannot hold up the command that writes it.
+func (r *Reporter) Release() {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.released = true
+	r.drained.Broadcast()
 }
 
 // Writer returns an io.Writer that reports each line written to it on stream; a trailing partial line is sent on Close.

@@ -67,10 +67,11 @@ type server struct {
 	uploaded bytes.Buffer
 	sources  int
 	// extend answers PATCH on the lease; source returns the descriptor for the nth request, from 1; requeue is the
-	// status that answers handing the lease back, 204 by default.
+	// status that answers handing the lease back, 204 by default; hold runs before each events batch is answered.
 	extend  func() protocol.Extension
 	source  func(count int) protocol.Source
 	requeue func() int
+	hold    func()
 }
 
 func newServer(t *testing.T) *server {
@@ -125,6 +126,9 @@ func (s *server) requeues() []recorded {
 }
 
 func (s *server) serveEvents(writer http.ResponseWriter, request *http.Request) {
+	if s.hold != nil {
+		s.hold()
+	}
 	body, _ := io.ReadAll(request.Body)
 	var batch struct {
 		Events []event `json:"events"`
@@ -862,6 +866,52 @@ func TestRunTimeout(t *testing.T) {
 	}
 	h.assertNoUpload(t)
 	h.assertDestroyed(t)
+}
+
+// flooding is a layer whose builds write output, as the Lume layer copies SSH output, until total bytes are written
+// whether or not the command was stopped; Exec returns only once that copy ends.
+type flooding struct {
+	*vm.Fake
+	total    int
+	returned chan time.Time
+}
+
+func (f *flooding) Exec(ctx context.Context, machine vm.Machine, command vm.Command) (int, error) {
+	copied := make(chan struct{})
+	go func() {
+		defer close(copied)
+		chunk := []byte(strings.Repeat(strings.Repeat("x", 1023)+"\n", 64))
+		for written := 0; written < f.total; written += len(chunk) {
+			_, _ = command.Stdout.Write(chunk)
+		}
+	}()
+	<-ctx.Done()
+	<-copied
+	f.returned <- time.Now()
+	return -1, context.Cause(ctx)
+}
+
+func TestRunTimeoutReleasesOutputHeldByBackpressure(t *testing.T) {
+	h := newHarness(t, nil)
+	held := make(chan struct{})
+	h.server.hold = func() { <-held }
+	t.Cleanup(func() { close(held) })
+	layer := &flooding{Fake: h.fake, total: 64 << 20, returned: make(chan time.Time, 1)}
+	h.runner.Layer = layer
+	lease := h.server.lease()
+	lease.Timeout = 1
+	started := time.Now()
+
+	go func() { _ = h.runner.Run(context.Background(), lease) }()
+
+	select {
+	case returned := <-layer.returned:
+		if elapsed := returned.Sub(started); elapsed > 3*time.Second {
+			t.Errorf("Exec returned after %v, want soon after the 1s timeout", elapsed)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the build output stayed blocked on backpressure after the lease timed out")
+	}
 }
 
 func TestRunPanicDestroysMachine(t *testing.T) {
