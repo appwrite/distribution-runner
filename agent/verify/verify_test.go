@@ -513,6 +513,30 @@ func TestTamperedSignatureIsUnsigned(t *testing.T) {
 	}
 }
 
+func TestTruncatedCodeDirectoryIsRefused(t *testing.T) {
+	for _, version := range []uint32{0x20001, scatterVersion, teamVersion, codeLimitVersion, codeDirectoryVersion} {
+		for length := 0; length <= codeDirectorySize; length++ {
+			blob := make([]byte, length)
+			if length >= 12 {
+				binary.BigEndian.PutUint32(blob[0:], codeDirectoryMagic)
+				binary.BigEndian.PutUint32(blob[4:], uint32(length))
+				binary.BigEndian.PutUint32(blob[8:], version)
+			}
+			if length >= 24 {
+				binary.BigEndian.PutUint32(blob[20:], uint32(length-1))
+			}
+			func() {
+				defer func() {
+					if recovered := recover(); recovered != nil {
+						t.Fatalf("version %#x, %d bytes: panic %v", version, length, recovered)
+					}
+				}()
+				parseCodeDirectory(blob)
+			}()
+		}
+	}
+}
+
 func TestForgedSignatureIsUnsigned(t *testing.T) {
 	spec := testSpec()
 	spec.ForgeCMS = true

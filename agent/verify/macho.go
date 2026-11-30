@@ -332,6 +332,9 @@ func parseCodeDirectory(blob []byte) (codeDirectory, error) {
 	}
 	directory.identifier = identifier
 	if version >= scatterVersion {
+		if len(blob) < scatterOffsetPosition+4 {
+			return codeDirectory{}, errors.New("code directory is too short for its version")
+		}
 		directory.scatter = order.Uint32(blob[scatterOffsetPosition:]) != 0
 	}
 	if version >= teamVersion {
