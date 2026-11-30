@@ -2,15 +2,23 @@ package verify
 
 import (
 	"archive/zip"
+	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/sha512"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/binary"
 	"io/fs"
+	"math/big"
 	"os"
+	"sync"
 	"time"
 )
 
-// Spec describes a synthetic IPA. With no option set, IPA accepts it for an Expected holding the same identifier,
-// versions and team, and Profile as the profile for that identifier. Each option breaks it one way.
+// Spec describes a synthetic IPA, signed with SampleCertificate. With no option set, IPA accepts it for an Expected
+// holding the same identifier, versions and team, Profile as the profile for that identifier, and SampleCertificate as
+// a signer, either in Signers or in that profile's DeveloperCertificates. Each option breaks it one way.
 type Spec struct {
 	Identifier  string
 	VersionName string
@@ -28,6 +36,8 @@ type Spec struct {
 	AdHoc bool
 	// EmptyCMS leaves the CMS blob empty, as only an ad hoc signature does.
 	EmptyCMS bool
+	// ForgeCMS writes a placeholder that is not a CMS signature into the CMS blob.
+	ForgeCMS bool
 	// Unsigned writes an executable without LC_CODE_SIGNATURE.
 	Unsigned bool
 	// ExtraApp adds a second Payload/*.app.
@@ -45,6 +55,28 @@ const (
 )
 
 var sampleModified = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+// sampleSeed derives the sample signer's Ed25519 key, so every sample carries the same certificate and signature bytes.
+var sampleSeed = sha256.Sum256([]byte("appwrite distribution sample signer, test only"))
+
+var sampleSigner = sync.OnceValues(func() ([]byte, error) {
+	key := ed25519.NewKeyFromSeed(sampleSeed[:])
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "Appwrite Distribution Sample Signer (TEST ONLY)"},
+		NotBefore:    sampleModified,
+		NotAfter:     sampleModified.AddDate(20, 0, 0),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning},
+	}
+	return x509.CreateCertificate(nil, template, template, key.Public(), key)
+})
+
+// SampleCertificate returns the DER certificate Sample signs with: a self-signed Ed25519 certificate no real profile
+// lists, which only drills and tests trust.
+func SampleCertificate() ([]byte, error) {
+	return sampleSigner()
+}
 
 type architecture struct {
 	cpu     uint32
@@ -104,6 +136,36 @@ type sampleEntry struct {
 }
 
 func sampleEntries(spec Spec) ([]sampleEntry, error) {
+	seal, err := sampleSeal(spec)
+	if err != nil {
+		return nil, err
+	}
+	entries := []sampleEntry{
+		{name: "Payload/", mode: fs.ModeDir | 0o755},
+		{name: sampleRoot, mode: fs.ModeDir | 0o755},
+		{name: sampleRoot + "_CodeSignature/", mode: fs.ModeDir | 0o755},
+		{name: sampleRoot + "_CodeSignature/CodeResources", mode: 0o644, data: seal.resources},
+		{name: sampleRoot + "Info.plist", mode: 0o644, data: seal.info},
+	}
+	executable, err := sampleExecutable(spec, seal)
+	if err != nil {
+		return nil, err
+	}
+	entries = append(entries, sampleEntry{name: sampleRoot + sampleName, mode: 0o755, data: executable})
+	if spec.Profile != nil {
+		entries = append(entries, sampleEntry{name: sampleRoot + "embedded.mobileprovision", mode: 0o644, data: spec.Profile})
+	}
+	if spec.ExtraApp {
+		entries = append(entries,
+			sampleEntry{name: "Payload/Extra.app/", mode: fs.ModeDir | 0o755},
+			sampleEntry{name: "Payload/Extra.app/Info.plist", mode: 0o644, data: seal.info},
+		)
+	}
+	return entries, nil
+}
+
+// sampleSeal returns the Info.plist, CodeResources and entitlements a sample's code signature seals.
+func sampleSeal(spec Spec) (sealed, error) {
 	info := map[string]any{
 		"CFBundleIdentifier":         spec.Identifier,
 		"CFBundleShortVersionString": spec.VersionName,
@@ -120,7 +182,7 @@ func sampleEntries(spec Spec) ([]sampleEntry, error) {
 	}
 	infoData, err := encode(info)
 	if err != nil {
-		return nil, err
+		return sealed{}, err
 	}
 	entitlements := spec.Entitlements
 	if entitlements == nil {
@@ -132,7 +194,7 @@ func sampleEntries(spec Spec) ([]sampleEntry, error) {
 	}
 	entitlementsData, err := encodeXML(entitlements)
 	if err != nil {
-		return nil, err
+		return sealed{}, err
 	}
 	infoHash := sha256.Sum256(infoData)
 	resources, err := encodeXML(map[string]any{
@@ -140,27 +202,9 @@ func sampleEntries(spec Spec) ([]sampleEntry, error) {
 		"files2": map[string]any{"Info.plist": map[string]any{"hash2": infoHash[:]}},
 	})
 	if err != nil {
-		return nil, err
+		return sealed{}, err
 	}
-
-	entries := []sampleEntry{
-		{name: "Payload/", mode: fs.ModeDir | 0o755},
-		{name: sampleRoot, mode: fs.ModeDir | 0o755},
-		{name: sampleRoot + "_CodeSignature/", mode: fs.ModeDir | 0o755},
-		{name: sampleRoot + "_CodeSignature/CodeResources", mode: 0o644, data: resources},
-		{name: sampleRoot + "Info.plist", mode: 0o644, data: infoData},
-		{name: sampleRoot + sampleName, mode: 0o755, data: sampleExecutable(spec, sealed{info: infoData, resources: resources, entitlements: entitlementsData})},
-	}
-	if spec.Profile != nil {
-		entries = append(entries, sampleEntry{name: sampleRoot + "embedded.mobileprovision", mode: 0o644, data: spec.Profile})
-	}
-	if spec.ExtraApp {
-		entries = append(entries,
-			sampleEntry{name: "Payload/Extra.app/", mode: fs.ModeDir | 0o755},
-			sampleEntry{name: "Payload/Extra.app/Info.plist", mode: 0o644, data: infoData},
-		)
-	}
-	return entries, nil
+	return sealed{info: infoData, resources: resources, entitlements: entitlementsData}, nil
 }
 
 // sealed is what a code signature binds besides the code: the special slots hash Info.plist, CodeResources and the
@@ -171,20 +215,29 @@ type sealed struct {
 	entitlements []byte
 }
 
-func sampleExecutable(spec Spec, seal sealed) []byte {
-	if !spec.Universal {
-		return machOSlice(arm64, spec, seal)
+func sampleExecutable(spec Spec, seal sealed) ([]byte, error) {
+	images := []architecture{arm64}
+	if spec.Universal {
+		images = append(images, amd64)
 	}
-	return universal([]machOImage{
-		{target: arm64, data: machOSlice(arm64, spec, seal)},
-		{target: amd64, data: machOSlice(amd64, spec, seal)},
-	})
+	slices := make([]machOImage, 0, len(images))
+	for _, target := range images {
+		data, err := machOSlice(target, spec, seal)
+		if err != nil {
+			return nil, err
+		}
+		slices = append(slices, machOImage{target: target, data: data})
+	}
+	if !spec.Universal {
+		return slices[0].data, nil
+	}
+	return universal(slices), nil
 }
 
 // machOSlice writes a 64-bit MH_EXECUTE header and, unless spec.Unsigned, one LC_CODE_SIGNATURE whose superblob
-// holds a code directory hashing the header and the sealed files, the entitlements and a CMS wrapper, which holds a
-// placeholder rather than a real signature.
-func machOSlice(target architecture, spec Spec, seal sealed) []byte {
+// holds a code directory hashing the header and the sealed files, the requirements, the entitlements and a CMS
+// signature over the code directory by SampleCertificate.
+func machOSlice(target architecture, spec Spec, seal sealed) ([]byte, error) {
 	commands, commandsSize := uint32(0), uint32(0)
 	if !spec.Unsigned {
 		commands, commandsSize = 1, codeSignatureSize
@@ -199,29 +252,41 @@ func machOSlice(target architecture, spec Spec, seal sealed) []byte {
 	order.PutUint32(image[16:], commands)
 	order.PutUint32(image[20:], commandsSize)
 	if spec.Unsigned {
-		return image
+		return image, nil
 	}
 	order.PutUint32(image[32:], codeSignatureCommand)
 	order.PutUint32(image[36:], codeSignatureSize)
 	order.PutUint32(image[40:], codeLimit)
-	size := len(sampleSuperBlob(spec, image, seal))
-	order.PutUint32(image[44:], uint32(size))
-	return append(image, sampleSuperBlob(spec, image, seal)...)
+	measured, err := sampleSuperBlob(spec, image, seal)
+	if err != nil {
+		return nil, err
+	}
+	order.PutUint32(image[44:], uint32(len(measured)))
+	signature, err := sampleSuperBlob(spec, image, seal)
+	if err != nil {
+		return nil, err
+	}
+	return append(image, signature...), nil
 }
 
-func sampleSuperBlob(spec Spec, code []byte, seal sealed) []byte {
+func sampleSuperBlob(spec Spec, code []byte, seal sealed) ([]byte, error) {
 	entitlements := blob(entitlementsMagic, seal.entitlements)
 	requirements := binary.BigEndian.AppendUint32(blob(requirementsMagic, nil), 0)
 	binary.BigEndian.PutUint32(requirements[4:], uint32(len(requirements)))
 	special := [][]byte{seal.info, requirements, seal.resources, nil, entitlements}
+	directory := sampleCodeDirectory(spec, code, special)
+	cms, err := sampleCMS(spec, directory)
+	if err != nil {
+		return nil, err
+	}
 	blobs := []struct {
 		slot uint32
 		data []byte
 	}{
-		{slot: 0, data: sampleCodeDirectory(spec, code, special)},
+		{slot: 0, data: directory},
 		{slot: 2, data: requirements},
 		{slot: 5, data: entitlements},
-		{slot: signatureWrapperSlot, data: blob(signatureWrapperMagic, sampleCMS(spec))},
+		{slot: signatureWrapperSlot, data: blob(signatureWrapperMagic, cms)},
 	}
 	header := uint32(12 + 8*len(blobs))
 	total := header
@@ -239,7 +304,7 @@ func sampleSuperBlob(spec Spec, code []byte, seal sealed) []byte {
 		data = append(data, current.data...)
 		offset += uint32(len(current.data))
 	}
-	return data
+	return data, nil
 }
 
 // sampleCodeDirectory hashes code into one page slot and each special entry into slot -(index+1), a nil entry
@@ -286,11 +351,73 @@ func sampleCodeDirectory(spec Spec, code []byte, special [][]byte) []byte {
 	return append(data, hash[:]...)
 }
 
-func sampleCMS(spec Spec) []byte {
-	if spec.AdHoc || spec.EmptyCMS {
-		return nil
+func sampleCMS(spec Spec, directory []byte) ([]byte, error) {
+	switch {
+	case spec.AdHoc || spec.EmptyCMS:
+		return nil, nil
+	case spec.ForgeCMS:
+		return []byte("sample: not a CMS signature"), nil
 	}
-	return []byte("sample: not a CMS signature")
+	certificate, err := SampleCertificate()
+	if err != nil {
+		return nil, err
+	}
+	parsed, err := x509.ParseCertificate(certificate)
+	if err != nil {
+		return nil, err
+	}
+	digest := sha512.Sum512(directory)
+	attributes, err := sampleAttributes(digest[:])
+	if err != nil {
+		return nil, err
+	}
+	identifier, err := asn1.Marshal(issuerAndSerial{Issuer: asn1.RawValue{FullBytes: parsed.RawIssuer}, Serial: parsed.SerialNumber})
+	if err != nil {
+		return nil, err
+	}
+	sha512Algorithm := pkix.AlgorithmIdentifier{Algorithm: oidSHA512}
+	return marshalSignedData(signedData{
+		Version:          1,
+		DigestAlgorithms: []pkix.AlgorithmIdentifier{sha512Algorithm},
+		Encapsulated:     encapsulatedContent{ContentType: oidData},
+		Certificates:     asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: certificate},
+		Signers: []signerInfo{{
+			Version:            1,
+			Identifier:         asn1.RawValue{FullBytes: identifier},
+			DigestAlgorithm:    sha512Algorithm,
+			SignedAttributes:   asn1.RawValue{FullBytes: append([]byte{0xA0}, attributes[1:]...)},
+			SignatureAlgorithm: pkix.AlgorithmIdentifier{Algorithm: oidEd25519},
+			Signature:          ed25519.Sign(ed25519.NewKeyFromSeed(sampleSeed[:]), attributes),
+		}},
+	})
+}
+
+// sampleAttributes returns the DER SET of signed attributes a CMS signature over content with this digest covers.
+func sampleAttributes(digest []byte) ([]byte, error) {
+	var attributes []attribute
+	for _, value := range []struct {
+		kind  asn1.ObjectIdentifier
+		value any
+	}{{oidContentType, oidData}, {oidMessageDigest, digest}} {
+		encoded, err := asn1.Marshal(value.value)
+		if err != nil {
+			return nil, err
+		}
+		attributes = append(attributes, attribute{
+			Type:   value.kind,
+			Values: asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: encoded},
+		})
+	}
+	return asn1.MarshalWithParams(attributes, "set")
+}
+
+// marshalSignedData wraps signed data in a CMS ContentInfo.
+func marshalSignedData(signed signedData) ([]byte, error) {
+	content, err := asn1.Marshal(signed)
+	if err != nil {
+		return nil, err
+	}
+	return asn1.Marshal(contentInfo{ContentType: oidSignedData, Content: asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: content}})
 }
 
 func blob(magic uint32, payload []byte) []byte {

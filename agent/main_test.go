@@ -321,7 +321,7 @@ func TestAgentRunsLeaseWithFakeVM(t *testing.T) {
 	agent := &agent{
 		client: client, credentials: credentials, capacity: 1, logger: logger,
 		runner: &lease.Runner{Client: client, Credentials: credentials, Layer: layer, Image: image,
-			Directory: settings.directory, AllowHTTP: true, Logger: logger, Interval: 10 * time.Millisecond},
+			Directory: settings.directory, AllowHTTP: true, Logger: logger, Interval: 10 * time.Millisecond, Signers: trustedSigners(t, settings)},
 	}
 	drain, stopDrain := context.WithCancel(context.Background())
 	done := plane.done
@@ -380,7 +380,7 @@ func fakeAgent(t *testing.T, plane *controlPlane) (*agent, *vm.Fake) {
 	return &agent{
 		client: client, credentials: credentials, labels: settings.labels, capacity: 1, logger: logger,
 		runner: &lease.Runner{Client: client, Credentials: credentials, Layer: layer, Image: image,
-			Directory: settings.directory, AllowHTTP: true, Logger: logger, Interval: 10 * time.Millisecond},
+			Directory: settings.directory, AllowHTTP: true, Logger: logger, Interval: 10 * time.Millisecond, Signers: trustedSigners(t, settings)},
 	}, machines
 }
 
@@ -656,4 +656,13 @@ func TestAgentKeepsClaimingWhenADestroyRetrySucceeds(t *testing.T) {
 	if live := machines.Live(); len(live) != 0 {
 		t.Errorf("machines left running: %v", live)
 	}
+}
+
+func trustedSigners(t *testing.T, settings config) [][]byte {
+	t.Helper()
+	trusted, err := signers(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return trusted
 }

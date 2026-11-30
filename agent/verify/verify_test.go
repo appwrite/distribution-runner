@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"compress/flate"
 	"crypto/sha256"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -27,7 +29,7 @@ const (
 )
 
 var (
-	testProfile   = []byte("profile for " + testIdentifier)
+	testProfile   = sampleProfile(sampleCertificate())
 	widgetProfile = []byte("profile for " + testIdentifier + ".widget")
 	sentinels     = []error{
 		ErrArchive, ErrEntries, ErrSize, ErrBundle, ErrInfo, ErrExecutable, ErrUnsigned,
@@ -56,6 +58,55 @@ func testExpected() Expected {
 			testIdentifier + ".widget": widgetProfile,
 		},
 	}
+}
+
+func sampleCertificate() []byte {
+	certificate, err := SampleCertificate()
+	if err != nil {
+		panic(err)
+	}
+	return certificate
+}
+
+// sampleProfile returns a provisioning profile listing certificates as its DeveloperCertificates. Its CMS envelope
+// carries no signer, since only the lease vouches for a profile.
+func sampleProfile(certificates ...[]byte) []byte {
+	developers := make([]any, 0, len(certificates))
+	for _, certificate := range certificates {
+		developers = append(developers, certificate)
+	}
+	content, err := encodeXML(map[string]any{"DeveloperCertificates": developers, "TeamIdentifier": []any{testTeam}})
+	if err != nil {
+		panic(err)
+	}
+	profile, err := marshalSignedData(signedData{
+		Version:          1,
+		DigestAlgorithms: []pkix.AlgorithmIdentifier{},
+		Encapsulated:     encapsulatedContent{ContentType: oidData, Content: content},
+		Signers:          []signerInfo{},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return profile
+}
+
+func testSlice(t *testing.T, target architecture, spec Spec, seal sealed) []byte {
+	t.Helper()
+	data, err := machOSlice(target, spec, seal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func testSeal(t *testing.T, spec Spec) sealed {
+	t.Helper()
+	seal, err := sampleSeal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return seal
 }
 
 func writeSample(t *testing.T, spec Spec) string {
@@ -298,9 +349,25 @@ func TestMismatch(t *testing.T) {
 		{
 			name:     "lease without a profile for the identifier",
 			expected: func(expected *Expected) { delete(expected.Profiles, testIdentifier) },
-			errors:   []error{ErrProfile},
-			signed:   true,
+			errors:   []error{ErrProfile, ErrUnsigned},
 		},
+		{
+			name: "signer missing from the lease profile",
+			spec: func(spec *Spec) { spec.Profile = sampleProfile([]byte("another certificate")) },
+			expected: func(expected *Expected) {
+				expected.Profiles[testIdentifier] = sampleProfile([]byte("another certificate"))
+			},
+			errors: []error{ErrUnsigned},
+		},
+		{
+			name: "signer trusted as a drill signer",
+			spec: func(spec *Spec) { spec.Profile = []byte("drill profile") },
+			expected: func(expected *Expected) {
+				expected.Profiles[testIdentifier], expected.Signers = []byte("drill profile"), [][]byte{sampleCertificate()}
+			},
+			signed: true,
+		},
+		{name: "forged cms signature", spec: func(spec *Spec) { spec.ForgeCMS = true }, errors: []error{ErrUnsigned}},
 		{name: "missing profile", spec: func(spec *Spec) { spec.Profile = nil }, errors: []error{ErrProfileMissing}},
 		{name: "ad hoc", spec: func(spec *Spec) { spec.AdHoc = true }, errors: []error{ErrUnsigned, ErrTeam}},
 		{name: "universal ad hoc", spec: func(spec *Spec) { spec.AdHoc, spec.Universal = true, true }, errors: []error{ErrUnsigned, ErrTeam}},
@@ -324,7 +391,12 @@ func TestMismatch(t *testing.T) {
 				test.expected(&expected)
 			}
 			result, err := IPA(writeSample(t, spec), expected, t.TempDir())
-			assertErrors(t, err, test.errors...)
+			if len(test.errors) == 0 && err != nil {
+				t.Fatalf("verify: %v", err)
+			}
+			if len(test.errors) > 0 {
+				assertErrors(t, err, test.errors...)
+			}
 			if result.Digest == "" || result.Size == 0 {
 				t.Fatal("result has no digest or size")
 			}
@@ -362,10 +434,7 @@ func TestUniversalSlicesMustAgree(t *testing.T) {
 	other.TeamID = "ZYXWV98765"
 	adHoc := testSpec()
 	adHoc.AdHoc = true
-	entitlements, err := encodeXML(map[string]any{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	seal := testSeal(t, testSpec())
 	cases := map[string]struct {
 		second Spec
 		errors []error
@@ -376,13 +445,116 @@ func TestUniversalSlicesMustAgree(t *testing.T) {
 	for name, test := range cases {
 		t.Run(name, func(t *testing.T) {
 			executable := universal([]machOImage{
-				{target: arm64, data: machOSlice(arm64, testSpec(), sealed{entitlements: entitlements})},
-				{target: amd64, data: machOSlice(amd64, test.second, sealed{entitlements: entitlements})},
+				{target: arm64, data: testSlice(t, arm64, testSpec(), seal)},
+				{target: amd64, data: testSlice(t, amd64, test.second, seal)},
 			})
 			path := rewrite(t, writeSample(t, testSpec()), named(sampleRoot+sampleName), sampleEntry{name: sampleRoot + sampleName, data: executable})
 			_, err := IPA(path, testExpected(), t.TempDir())
 			assertErrors(t, err, test.errors...)
 		})
+	}
+}
+
+func TestTamperedSignatureIsUnsigned(t *testing.T) {
+	seal := testSeal(t, testSpec())
+	executable := sampleRoot + sampleName
+	flipped := testSlice(t, arm64, testSpec(), seal)
+	flipped[24] ^= 1
+	other := testSpec()
+	other.Identifier = "io.example.other"
+	cases := []struct {
+		name    string
+		drop    func(string) bool
+		entries []sampleEntry
+		reason  string
+	}{
+		{
+			name:    "executable byte flipped after signing",
+			drop:    named(executable),
+			entries: []sampleEntry{{name: executable, data: flipped}},
+			reason:  "the code signature does not seal page 0 of the executable",
+		},
+		{
+			name:    "code resources changed after signing",
+			drop:    named(sampleRoot + "_CodeSignature/CodeResources"),
+			entries: []sampleEntry{{name: sampleRoot + "_CodeSignature/CodeResources", data: append(append([]byte{}, seal.resources...), '\n')}},
+			reason:  "the code signature does not seal this _CodeSignature/CodeResources",
+		},
+		{
+			name:    "info changed after signing",
+			drop:    named(sampleRoot + "Info.plist"),
+			entries: []sampleEntry{{name: sampleRoot + "Info.plist", data: testSeal(t, Spec{Identifier: testIdentifier, VersionName: testVersionName, VersionCode: testVersionCode, XML: true}).info}},
+			reason:  "the code signature does not seal this Info.plist",
+		},
+		{
+			name:    "code directory for another identifier",
+			drop:    named(executable),
+			entries: []sampleEntry{{name: executable, data: testSlice(t, arm64, other, seal)}},
+			reason:  `code directory identifier "io.example.other" does not match CFBundleIdentifier`,
+		},
+		{
+			name:   "code resources missing",
+			drop:   named(sampleRoot + "_CodeSignature/CodeResources"),
+			reason: "bundle has no _CodeSignature/CodeResources",
+		},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			path := rewrite(t, writeSample(t, testSpec()), test.drop, test.entries...)
+			result, err := IPA(path, testExpected(), t.TempDir())
+			assertErrors(t, err, ErrUnsigned)
+			if result.Signed {
+				t.Fatal("tampered ipa reported signed")
+			}
+			if !strings.Contains(err.Error(), test.reason) {
+				t.Fatalf("error %q does not say %q", err, test.reason)
+			}
+		})
+	}
+}
+
+func TestForgedSignatureIsUnsigned(t *testing.T) {
+	spec := testSpec()
+	spec.ForgeCMS = true
+	result, err := IPA(writeSample(t, spec), testExpected(), t.TempDir())
+	assertErrors(t, err, ErrUnsigned)
+	if result.Signed {
+		t.Fatal("ipa with a placeholder CMS payload reported signed")
+	}
+}
+
+func TestDeveloperCertificatesReadsBER(t *testing.T) {
+	certificate := sampleCertificate()
+	content, err := encodeXML(map[string]any{"DeveloperCertificates": []any{certificate}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	indefinite := func(tag byte, children ...[]byte) []byte {
+		return append(append([]byte{tag, 0x80}, bytes.Join(children, nil)...), 0, 0)
+	}
+	marshal := func(value any) []byte {
+		encoded, err := asn1.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return encoded
+	}
+	half := len(content) / 2
+	profile := indefinite(0x30,
+		marshal(oidSignedData),
+		indefinite(0xA0, indefinite(0x30,
+			marshal(1),
+			indefinite(0x31),
+			indefinite(0x30, marshal(oidData), indefinite(0xA0, indefinite(0x24, element([]byte{0x04}, content[:half]), element([]byte{0x04}, content[half:])))),
+			indefinite(0x31),
+		)),
+	)
+	certificates, err := developerCertificates(profile)
+	if err != nil {
+		t.Fatalf("developer certificates: %v", err)
+	}
+	if len(certificates) != 1 || !bytes.Equal(certificates[0], certificate) {
+		t.Fatalf("developer certificates = %d entries, want the sample certificate", len(certificates))
 	}
 }
 
@@ -492,9 +664,9 @@ func infoWith(t *testing.T, mutate func(map[string]any)) []byte {
 func TestMalformedBundle(t *testing.T) {
 	info := sampleRoot + "Info.plist"
 	executable := sampleRoot + sampleName
-	truncated := machOSlice(arm64, testSpec(), sealed{})
+	truncated := testSlice(t, arm64, testSpec(), sealed{})
 	truncated = truncated[:len(truncated)-40]
-	badEntitlements := machOSlice(arm64, testSpec(), sealed{entitlements: []byte("not a plist")})
+	badEntitlements := testSlice(t, arm64, testSpec(), sealed{entitlements: []byte("not a plist")})
 	cases := []struct {
 		name    string
 		drop    func(string) bool

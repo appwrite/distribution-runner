@@ -25,6 +25,7 @@ import (
 
 	"github.com/appwrite/distribution-runner/agent/lease"
 	"github.com/appwrite/distribution-runner/agent/protocol"
+	"github.com/appwrite/distribution-runner/agent/verify"
 	"github.com/appwrite/distribution-runner/agent/vm"
 )
 
@@ -120,6 +121,10 @@ func run(arguments []string, lookup func(string) string, logger *slog.Logger) er
 		return err
 	}
 	layer, image := backend(settings)
+	trusted, err := signers(settings)
+	if err != nil {
+		return err
+	}
 	agent := &agent{
 		client:      client,
 		credentials: credentials,
@@ -134,6 +139,7 @@ func run(arguments []string, lookup func(string) string, logger *slog.Logger) er
 			Directory:   settings.directory,
 			AllowHTTP:   settings.allowHTTP,
 			Logger:      logger,
+			Signers:     trusted,
 		},
 	}
 	if err := agent.runner.Sweep(drain); err != nil {
@@ -246,6 +252,19 @@ func backend(settings config) (vm.Layer, string) {
 		Key:       settings.key,
 		Directory: settings.directory,
 	}, settings.golden
+}
+
+// signers returns the certificates trusted to sign an IPA besides the lease profile's: the sample signer for the fake
+// backend, whose builds sign with it, and none otherwise.
+func signers(settings config) ([][]byte, error) {
+	if settings.backend != backendFake {
+		return nil, nil
+	}
+	certificate, err := verify.SampleCertificate()
+	if err != nil {
+		return nil, fmt.Errorf("sample signer: %w", err)
+	}
+	return [][]byte{certificate}, nil
 }
 
 // enrol returns the credentials in the state file, enrolling with the secret and saving them when there are none.

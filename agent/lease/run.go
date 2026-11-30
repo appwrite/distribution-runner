@@ -118,6 +118,9 @@ type Runner struct {
 	Download  *http.Client
 	AllowHTTP bool
 	Logger    *slog.Logger
+	// Signers are DER certificates trusted to sign an IPA besides the lease profile's DeveloperCertificates. Only the
+	// fake backend sets it, to verify.SampleCertificate.
+	Signers [][]byte
 	// Interval is how often logs are sent, a second by default. Grace bounds destroying the VM, 2 minutes by default.
 	Interval time.Duration
 	Grace    time.Duration
@@ -436,6 +439,7 @@ func (e *execution) expected() (verify.Expected, error) {
 		VersionCode: strconv.Itoa(e.lease.Version.Code),
 		TeamID:      signing.TeamID,
 		Profiles:    signing.Profiles,
+		Signers:     e.runner.Signers,
 	}, nil
 }
 

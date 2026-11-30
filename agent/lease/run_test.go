@@ -351,8 +351,18 @@ func newHarness(t *testing.T, build func(_ context.Context, work string, environ
 			Logger:      slog.New(slog.NewTextHandler(output, &slog.HandlerOptions{Level: slog.LevelDebug})),
 			Interval:    10 * time.Millisecond,
 			Grace:       5 * time.Second,
+			Signers:     sampleSigners(t),
 		},
 	}
+}
+
+func sampleSigners(t *testing.T) [][]byte {
+	t.Helper()
+	certificate, err := verify.SampleCertificate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return [][]byte{certificate}
 }
 
 // privateDirectory is a temporary directory only its owner may enter, as Runner.Directory must be.

@@ -6,12 +6,14 @@ import (
 	"archive/zip"
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"slices"
 	"strings"
 )
 
@@ -50,16 +52,22 @@ const VersionNameBytes = 64
 
 // Expected holds the lease values an IPA must match. Profiles maps bundle identifiers to provisioning profile bytes.
 // An empty VersionName keeps the project's version: the IPA may declare any version name of 1 to VersionNameBytes bytes.
+// Signers are DER certificates trusted to sign the IPA besides the DeveloperCertificates of the profile for
+// Identifier; only drills that sign with SampleCertificate set it.
 type Expected struct {
 	Identifier  string
 	VersionName string
 	VersionCode string
 	TeamID      string
 	Profiles    map[string][]byte
+	Signers     [][]byte
 }
 
 // Result is what the agent read from the IPA. Digest is the lowercase hex SHA-256 of the file. Signed means every
-// slice carries a code signature that is not ad hoc, the bundle is sealed and it embeds a profile, as RFC §14 defines it.
+// slice carries a code signature that is not ad hoc whose CMS signature by a trusted signer verifies over its code
+// directory, the code directory seals the slice's code pages, Info.plist, the requirements, CodeResources and the
+// entitlements, and the bundle embeds a profile, as RFC §14 defines it. A trusted signer is one of the
+// DeveloperCertificates of the lease's profile for the bundle, or one of Expected.Signers.
 type Result struct {
 	Digest       string         `json:"digest"`
 	Size         int64          `json:"size"`
@@ -79,6 +87,7 @@ type limits struct {
 	profile       int64
 	executable    int64
 	signature     int64
+	resources     int64
 	entitlements  int
 	architectures uint32
 }
@@ -94,6 +103,7 @@ var defaults = limits{
 	profile:       1 << 20,
 	executable:    1 << 30,
 	signature:     16 << 20,
+	resources:     16 << 20,
 	entitlements:  1 << 20,
 	architectures: 8,
 }
@@ -151,7 +161,10 @@ func verify(path string, expected Expected, spool string, limits limits) (Result
 		return result, err
 	}
 	embedded := err == nil
-	reason := ipa.unsigned(slices)
+	reason, err := ipa.unsigned(slices, bundle, signers(expected))
+	if err != nil {
+		return result, err
+	}
 
 	var failures []error
 	if bundle.identifier != expected.Identifier {
@@ -301,6 +314,7 @@ func (a *archive) read(name string, limit int64) ([]byte, error) {
 }
 
 type bundleInfo struct {
+	data        []byte
 	identifier  string
 	versionName string
 	versionCode string
@@ -308,11 +322,11 @@ type bundleInfo struct {
 }
 
 func (a *archive) info() (bundleInfo, error) {
-	dictionary, err := a.plist(a.root)
+	dictionary, data, err := a.plist(a.root)
 	if err != nil {
 		return bundleInfo{}, err
 	}
-	var bundle bundleInfo
+	bundle := bundleInfo{data: data}
 	for key, target := range map[string]*string{
 		"CFBundleIdentifier":         &bundle.identifier,
 		"CFBundleShortVersionString": &bundle.versionName,
@@ -331,20 +345,21 @@ func (a *archive) info() (bundleInfo, error) {
 	return bundle, nil
 }
 
-// plist decodes the Info.plist of the bundle at directory, a path inside the archive ending in "/".
-func (a *archive) plist(directory string) (map[string]any, error) {
+// plist decodes the Info.plist of the bundle at directory, a path inside the archive ending in "/", and returns its
+// bytes too.
+func (a *archive) plist(directory string) (map[string]any, []byte, error) {
 	data, err := a.read(directory+"Info.plist", a.limits.plist)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("%w: %s has no Info.plist", ErrInfo, directory)
+		return nil, nil, fmt.Errorf("%w: %s has no Info.plist", ErrInfo, directory)
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	dictionary, err := decodeDictionary(data)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s: %w", ErrInfo, directory, err)
+		return nil, nil, fmt.Errorf("%w: %s: %w", ErrInfo, directory, err)
 	}
-	return dictionary, nil
+	return dictionary, data, nil
 }
 
 func (a *archive) signatures(executable string) ([]signature, error) {
@@ -417,20 +432,86 @@ func (r archiveReader) Read(buffer []byte) (int, error) {
 	return count, err
 }
 
-func (a *archive) unsigned(slices []signature) string {
-	for _, slice := range slices {
-		if !slice.present {
-			return "executable has no code signature"
+// signers returns the certificates trusted to sign the IPA: the DeveloperCertificates of the lease's profile for its
+// identifier, which the IPA must embed byte for byte, and the Signers a drill adds.
+func signers(expected Expected) [][]byte {
+	trusted, _ := developerCertificates(expected.Profiles[expected.Identifier])
+	return append(trusted, expected.Signers...)
+}
+
+// unsigned says why the IPA is not signed for distribution, or returns empty when it is. It verifies every slice's
+// signature against its own code and the bundle's sealed files, and its CMS signature against the trusted signers.
+func (a *archive) unsigned(found []signature, bundle bundleInfo, trusted [][]byte) (string, error) {
+	resources, err := a.read(a.root+"_CodeSignature/CodeResources", a.limits.resources)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "bundle has no _CodeSignature/CodeResources", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	for _, slice := range found {
+		switch {
+		case !slice.present:
+			return "executable has no code signature", nil
+		case slice.adHoc:
+			return "executable is ad hoc signed", nil
+		case len(slice.cms) == 0:
+			return "signature is not ad hoc but carries no CMS signature", nil
+		case slice.directory == nil:
+			return "code signature has no code directory in slot 0", nil
+		case slice.unsealed != "":
+			return slice.unsealed, nil
+		case slice.directory.identifier != bundle.identifier:
+			return fmt.Sprintf("code directory identifier %q does not match CFBundleIdentifier %q", slice.directory.identifier, bundle.identifier), nil
 		}
-		if slice.adHoc {
-			return "executable is ad hoc signed"
+		if reason := sealedFiles(slice, bundle.data, resources); reason != "" {
+			return reason, nil
 		}
-		if !slice.cms {
-			return "signature is not ad hoc but carries no CMS signature"
+		certificate, err := cmsSigner(slice.cms, slice.directory.raw)
+		if err != nil {
+			return "the CMS signature is invalid: " + err.Error(), nil
+		}
+		if !slices.ContainsFunc(trusted, func(candidate []byte) bool { return bytes.Equal(candidate, certificate.Raw) }) {
+			return "the code signing certificate is not one of the lease profile's DeveloperCertificates", nil
 		}
 	}
-	if _, ok := a.entries[a.root+"_CodeSignature/CodeResources"]; !ok {
-		return "bundle has no _CodeSignature/CodeResources"
+	return "", nil
+}
+
+// sealedFiles says why a slice's code directory does not seal Info.plist, CodeResources and the blobs in its special
+// slots: a sealed blob that is missing or differs, or a blob that is not sealed.
+func sealedFiles(slice signature, info []byte, resources []byte) string {
+	directory := *slice.directory
+	for _, file := range []struct {
+		slot uint32
+		name string
+		data []byte
+	}{{infoSlot, "Info.plist", info}, {resourcesSlot, "_CodeSignature/CodeResources", resources}} {
+		if !bytes.Equal(directory.sealed(file.slot), directory.digest(file.data)) {
+			return "the code signature does not seal this " + file.name
+		}
+	}
+	for _, blob := range []struct {
+		slot  uint32
+		magic uint32
+		name  string
+	}{
+		{requirementsSlot, requirementsMagic, "requirements"},
+		{entitlementsSlot, entitlementsMagic, "entitlements"},
+		{derEntitlementsSlot, derEntitlementsMagic, "DER entitlements"},
+	} {
+		sealed := directory.sealed(blob.slot)
+		data, ok := slice.special[blob.slot]
+		switch {
+		case !ok && sealed != nil:
+			return "the code signature seals " + blob.name + " that are missing"
+		case !ok:
+			continue
+		case binary.BigEndian.Uint32(data) != blob.magic:
+			return fmt.Sprintf("code signature slot %d does not hold %s", blob.slot, blob.name)
+		case !bytes.Equal(sealed, directory.digest(data)):
+			return "the code signature does not seal these " + blob.name
+		}
 	}
 	return ""
 }
@@ -449,7 +530,7 @@ func (a *archive) nestedProfiles(profiles map[string][]byte) ([]error, error) {
 		if err != nil {
 			return nil, err
 		}
-		dictionary, err := a.plist(directory)
+		dictionary, _, err := a.plist(directory)
 		if err != nil {
 			failures = append(failures, fmt.Errorf("%w: %s: %v", ErrProfile, name, err))
 			continue
