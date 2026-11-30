@@ -21,6 +21,7 @@ PROFILE_SIGNER_ISSUER = 'C=US,O=Apple Inc.,OU=Certification Authority,CN=Apple i
 
 MAX_PLIST_BYTES = 1 << 20
 MAX_PROFILE_BYTES = 1 << 20
+MAX_RESOURCES_BYTES = 16 << 20
 MAX_LOAD_COMMANDS_BYTES = 1 << 20
 MAX_SIGNATURE_BYTES = 64 << 20
 CHUNK_BYTES = 1 << 20
@@ -33,19 +34,26 @@ CODE_SIGNATURE_COMMAND = 0x1D
 
 SUPERBLOB_MAGIC = 0xFADE0CC0
 CODE_DIRECTORY_MAGIC = 0xFADE0C02
+REQUIREMENTS_MAGIC = 0xFADE0C01
 ENTITLEMENTS_MAGIC = 0xFADE7171
 DER_ENTITLEMENTS_MAGIC = 0xFADE7172
 CMS_MAGIC = 0xFADE0B01
 CODE_DIRECTORY_SLOT = 0
 INFO_SLOT = 1
+REQUIREMENTS_SLOT = 2
+RESOURCES_SLOT = 3
 ENTITLEMENTS_SLOT = 5
 DER_ENTITLEMENTS_SLOT = 7
 CMS_SLOT = 0x10000
 BLOB_HEADER_BYTES = 8
 CODE_DIRECTORY_HEADER_BYTES = 40
 ADHOC_FLAG = 0x2
+SCATTER_VERSION = 0x20100
+SCATTER_OFFSET = 44
 TEAM_VERSION = 0x20200
 TEAM_OFFSET = 48
+CODE_LIMIT_64_VERSION = 0x20300
+CODE_LIMIT_64_OFFSET = 56
 HASHES = {1: ('sha1', 20), 2: ('sha256', 32), 3: ('sha256', 20), 4: ('sha384', 48)}
 
 PEM_BEGIN = '-----BEGIN CERTIFICATE-----'
@@ -69,6 +77,9 @@ class Directory(NamedTuple):
     hash_offset: int
     hash_size: int
     special_count: int
+    code_count: int
+    code_limit: int
+    page_size: int
 
 
 class Stream:
@@ -141,9 +152,9 @@ def code_signature(stream):
             if length > MAX_SIGNATURE_BYTES:
                 raise Malformed(f'code signature declares {length} bytes, limit {MAX_SIGNATURE_BYTES}')
             stream.skip(base + offset)
-            return stream.read(length)
+            return stream.read(length), base
         cursor += size
-    return None
+    return None, base
 
 
 def superblob(data):
@@ -181,17 +192,22 @@ def c_string(blob, offset, name):
 def code_directory(blob):
     if len(blob) < CODE_DIRECTORY_HEADER_BYTES:
         raise Invalid('CodeDirectory is truncated')
-    version, flags, hash_offset, identity_offset, special_count, _, _, hash_size, hash_type = struct.unpack_from(
-        '>7I2B', blob, 8,
+    version, flags, hash_offset, identity_offset, special_count, code_count, code_limit, hash_size, hash_type, _, page_shift = (
+        struct.unpack_from('>7I4B', blob, 8)
     )
+    if version >= SCATTER_VERSION and len(blob) >= SCATTER_OFFSET + 4 and struct.unpack_from('>I', blob, SCATTER_OFFSET)[0]:
+        raise Invalid('CodeDirectory scatter vectors are not supported')
     team = None
     if version >= TEAM_VERSION and len(blob) >= TEAM_OFFSET + 4:
         offset = struct.unpack_from('>I', blob, TEAM_OFFSET)[0]
         if offset:
             team = c_string(blob, offset, 'team identifier')
+    if version >= CODE_LIMIT_64_VERSION and len(blob) >= CODE_LIMIT_64_OFFSET + 8:
+        code_limit = struct.unpack_from('>Q', blob, CODE_LIMIT_64_OFFSET)[0] or code_limit
     return Directory(
         blob, bool(flags & ADHOC_FLAG), team, c_string(blob, identity_offset, 'identifier'),
-        hash_type, hash_offset, hash_size, special_count,
+        hash_type, hash_offset, hash_size, special_count, code_count, code_limit,
+        1 << page_shift if page_shift else code_limit,
     )
 
 
@@ -210,7 +226,27 @@ def digest(directory, data):
     return hashlib.new(name, data).digest()[:size]
 
 
-def bind(directory, slots, info_data, info):
+def code_pages(stream, base, directory):
+    pages = -(-directory.code_limit // directory.page_size) if directory.code_limit else 0
+    if pages != directory.code_count:
+        raise Invalid(f'CodeDirectory declares {directory.code_count} code pages, its code limit needs {pages}')
+    if directory.hash_offset + pages * directory.hash_size > len(directory.blob):
+        raise Invalid('CodeDirectory code hashes overrun the blob')
+    name, size = HASHES[directory.hash_type]
+    stream.skip(base)
+    for page in range(pages):
+        remaining = min(directory.page_size, directory.code_limit - page * directory.page_size)
+        hasher = hashlib.new(name)
+        while remaining:
+            chunk = stream.read(min(CHUNK_BYTES, remaining))
+            hasher.update(chunk)
+            remaining -= len(chunk)
+        start = directory.hash_offset + page * directory.hash_size
+        if hasher.digest()[:size] != directory.blob[start:start + directory.hash_size]:
+            raise Invalid(f'the code signature does not seal page {page} of the executable')
+
+
+def bind(directory, slots, info_data, info, resources_data):
     if directory.hash_type not in HASHES or HASHES[directory.hash_type][1] != directory.hash_size:
         raise Invalid(f'CodeDirectory hash type {directory.hash_type} with size {directory.hash_size} is not supported')
     if directory.identifier != text(info, 'CFBundleIdentifier'):
@@ -219,7 +255,12 @@ def bind(directory, slots, info_data, info):
         )
     if special_hash(directory, INFO_SLOT) != digest(directory, info_data):
         raise Invalid('the code signature does not seal this Info.plist')
+    if resources_data is None:
+        raise Invalid('signature is not ad hoc but the bundle has no _CodeSignature/CodeResources')
+    if special_hash(directory, RESOURCES_SLOT) != digest(directory, resources_data):
+        raise Invalid('the code signature does not seal this _CodeSignature/CodeResources')
     for slot, magic, name in (
+        (REQUIREMENTS_SLOT, REQUIREMENTS_MAGIC, 'requirements'),
         (ENTITLEMENTS_SLOT, ENTITLEMENTS_MAGIC, 'entitlements'),
         (DER_ENTITLEMENTS_SLOT, DER_ENTITLEMENTS_MAGIC, 'DER entitlements'),
     ):
@@ -368,7 +409,7 @@ def inspect(path, directory):
         if root + executable not in names:
             raise Malformed(f'executable {executable} is missing')
         with archive.open(root + executable) as handle:
-            signature = code_signature(Stream(handle))
+            signature, base = code_signature(Stream(handle))
 
         adhoc, team, entitlements, leaf = False, None, None, None
         if signature is not None:
@@ -386,7 +427,11 @@ def inspect(path, directory):
             if not adhoc:
                 if not cms:
                     raise Invalid('signature is not ad hoc but carries no CMS signature')
-                bind(code, slots, info_data, info)
+                resources = root + '_CodeSignature/CodeResources'
+                resources_data = bounded(archive, resources, MAX_RESOURCES_BYTES) if resources in names else None
+                bind(code, slots, info_data, info, resources_data)
+                with archive.open(root + executable) as handle:
+                    code_pages(Stream(handle), base, code)
                 leaf = signer(cms, directory_blob, directory)
 
         provision = None

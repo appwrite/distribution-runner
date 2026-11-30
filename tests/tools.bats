@@ -735,6 +735,30 @@ PYTHON
   assert_missing "$WORKSPACE/output/result.json"
 }
 
+@test 'inspect: an IPA whose executable code was changed after signing is rejected with 3' {
+  local ipa=$BATS_TEST_TMPDIR/app.ipa
+  mint "$BATS_TEST_TMPDIR/original.ipa" --team "$TEAM"
+  tamper code "$BATS_TEST_TMPDIR/original.ipa" "$ipa"
+
+  inspect ipa "$ipa"
+
+  assert_status 3
+  assert_stderr_contains 'the code signature does not seal page 1 of the executable'
+  assert_missing "$WORKSPACE/output/result.json"
+}
+
+@test 'inspect: an IPA whose CodeResources were changed after signing is rejected with 3' {
+  local ipa=$BATS_TEST_TMPDIR/app.ipa
+  mint "$BATS_TEST_TMPDIR/original.ipa" --team "$TEAM"
+  tamper resources "$BATS_TEST_TMPDIR/original.ipa" "$ipa"
+
+  inspect ipa "$ipa"
+
+  assert_status 3
+  assert_stderr_contains 'the code signature does not seal this _CodeSignature/CodeResources'
+  assert_missing "$WORKSPACE/output/result.json"
+}
+
 @test 'inspect: a CodeDirectory identifier other than CFBundleIdentifier is rejected with 3' {
   local ipa=$BATS_TEST_TMPDIR/app.ipa
   mint "$ipa" --team "$TEAM" --code-identifier io.appwrite.distribution.other

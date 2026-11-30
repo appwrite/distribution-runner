@@ -25,6 +25,7 @@ ENTITLEMENT_KEY = b'beta-reports-active'
 SWAPPED_IDENTIFIER = 'io.appwrite.distribution.swapped'
 EXTRA_ENTRIES = 50
 TRUNCATED_EXECUTABLE_BYTES = 2000
+CODE_BYTE = 4096 + 64
 UNREACHABLE_OFFSET = (1 << 64) - 1
 PREFIX = b'JUNK'
 MANIFEST = 'base/manifest/AndroidManifest.xml'
@@ -148,6 +149,10 @@ def archive_mode(mode, source, target):
         write(target, replace(items, executable_name(items), lambda data: flip(data, 0)))
     elif mode == 'der-entitlements':
         write(target, replace(items, executable_name(items), lambda data: flip(data, data.index(DER_ENTITLEMENTS_MAGIC))))
+    elif mode == 'code':
+        write(target, replace(items, executable_name(items), lambda data: data[:CODE_BYTE] + bytes([data[CODE_BYTE] ^ 1]) + data[CODE_BYTE + 1:]))
+    elif mode == 'resources':
+        write(target, replace(items, application(items, '.app/_CodeSignature/CodeResources'), lambda data: data + b'\n'))
     elif mode == 'truncate-executable':
         write(target, replace(items, executable_name(items), lambda data: data[:TRUNCATED_EXECUTABLE_BYTES]))
     elif mode == 'drop-executable':
