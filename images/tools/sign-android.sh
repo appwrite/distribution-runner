@@ -22,7 +22,15 @@ output="$workspace/output"
 java_seconds="${DISTRIBUTION_MAX_JAVA_SECONDS:-600}"
 
 exec 3>&2
-secrets=$(mktemp -d /dev/shm/signing.XXXXXX 2>/dev/null) || secrets=$(mktemp -d)
+fail() {
+  echo "sign-android.sh: $2" >&3
+  exit "$1"
+}
+
+secrets=$(mktemp -d /dev/shm/signing.XXXXXX) || {
+  rm -f "$bundle"
+  fail "$EXIT_SIGNING" 'cannot create the signing secrets directory on tmpfs under /dev/shm'
+}
 work=$(mktemp -d)
 staged=''
 child=''
@@ -37,11 +45,6 @@ interrupt() {
 trap cleanup EXIT
 trap 'interrupt $EXIT_TERMINATED' TERM
 trap 'interrupt $EXIT_INTERRUPTED' INT
-
-fail() {
-  echo "sign-android.sh: $2" >&3
-  exit "$1"
-}
 
 run() {
   "$@" 3>&- &

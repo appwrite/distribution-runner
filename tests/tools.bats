@@ -328,6 +328,21 @@ assert_verification_fails() {
   assert_not_signed
 }
 
+@test 'sign: no tmpfs secrets directory fails with 5 instead of falling back to disk' {
+  shim mktemp "case \" \$* \" in
+  *' /dev/shm/'*) exit 1 ;;
+  *) exec \"\$real\" \"\$@\" ;;
+esac"
+  write_bundle "$PKCS12_KEYSTORE" "$PKCS12_PASSWORD" upload "$PKCS12_PASSWORD"
+
+  sign PATH="$SHIMS:$PATH"
+
+  assert_status 5
+  assert_stderr_contains 'cannot create the signing secrets directory on tmpfs under /dev/shm'
+  assert_bundle_consumed
+  assert_not_signed
+}
+
 @test 'sign: a verification that does not report jar verified. fails with 6' {
   assert_verification_fails unverified 'jarsigner did not report jar verified.'
 }

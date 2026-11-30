@@ -74,7 +74,7 @@ Every child process runs in the background and the script waits for it, so `SIGT
 
 Steps:
 
-1. Read `bundle.json`, delete it, then validate it. The keystore, both passwords, the alias and the exported certificate go to `0600` files in a private directory on tmpfs (`/dev/shm/signing.*`; only if that cannot be created, a private directory under `$TMPDIR`). It is removed on exit, and because it is on tmpfs it never reaches the container's disk layer, so a SIGKILL, an OOM kill or a timeout kill leaves nothing that `docker cp` could read from the stopped container. Passwords reach `keytool` and `jarsigner` only through `-storepass:file` and `-keypass:file`, never the environment, the command line or the output.
+1. Read `bundle.json`, delete it, then validate it. The keystore, both passwords, the alias and the exported certificate go to `0600` files in a private directory on tmpfs (`/dev/shm/signing.*`; when it cannot be created the script deletes `bundle.json` and fails with `5` rather than fall back to disk). It is removed on exit, and because it is on tmpfs it never reaches the container's disk layer, so a SIGKILL, an OOM kill or a timeout kill leaves nothing that `docker cp` could read from the stopped container. Passwords reach `keytool` and `jarsigner` only through `-storepass:file` and `-keypass:file`, never the environment, the command line or the output.
 2. Run the archive checks above and refuse an input that already carries a signature entry: a top-level `META-INF/` entry, compared case-insensitively, ending in `.SF`, `.RSA`, `.DSA` or `.EC`, or starting with `SIG-`.
 3. Run `bundletool dump manifest` once, parse its XML in `manifest.py`, and refuse a `package` or `versionCode` other than the expected one.
 4. Export the keystore certificate with `keytool -exportcert` (a wrong store password or an unknown alias fails here) and pick the algorithm from its public key with `openssl` (RSA → `SHA256withRSA`, EC → `SHA256withECDSA`). Sign with `jarsigner -sigalg <that> -digestalg SHA-256`. No `-storetype`: the JDK detects PKCS#12 and JKS itself.
@@ -97,7 +97,7 @@ Steps:
 | 0 | Signed, verified, outputs written |
 | 3 | Refused: package or version code mismatch, input not a readable zip, archive ceilings exceeded, a layout outside the accepted one above (prepended data, an end record that does not end the file, a zip64 record that disagrees with it, a central directory not where the record says), end record that disagrees with the central directory, duplicate entry names, encrypted entries, unsupported compression, unreadable manifest, non-numeric SDK level |
 | 4 | Refused: the input already carries a signature |
-| 5 | Signing failed: wrong store or key password, unknown alias, unreadable certificate, unsupported key algorithm, `jarsigner` error |
+| 5 | Signing failed: no tmpfs secrets directory under `/dev/shm`, wrong store or key password, unknown alias, unreadable certificate, unsupported key algorithm, `jarsigner` error |
 | 6 | Verification failed: `jar verified.` missing, not exactly one signer, a digest or signature algorithm other than the pinned one, unsigned entries, an unreadable signer certificate, or a signer other than the keystore certificate |
 | 7 | `bundle.json` missing or malformed, `DISTRIBUTION_IDENTIFIER` or `DISTRIBUTION_VERSION_CODE` missing or malformed, a `DISTRIBUTION_MAX_*` value that is not a positive integer, or the input bundle missing. The bundle is deleted in every case |
 | 8 | A `bundletool`, `keytool` or `jarsigner` run took longer than `DISTRIBUTION_MAX_JAVA_SECONDS` |
