@@ -55,7 +55,7 @@ type signature struct {
 	special      map[uint32][]byte
 	cms          []byte
 	unsealed     string
-	cdhashes     [][]byte
+	directories  []codeDirectory
 }
 
 // codeDirectory is a parsed code directory blob. A zero pageSize makes the whole code limit one page.
@@ -276,8 +276,8 @@ func superBlob(data []byte) (signature, error) {
 			if directories > 0 && directory.team != found.team {
 				return signature{}, errors.New("code directories name different teams")
 			}
-			if cdhash, ok := directory.cdhash(); ok && (slot == 0 || slot >= alternateFirst && slot <= alternateLast) {
-				found.cdhashes = append(found.cdhashes, cdhash)
+			if slot == 0 || slot >= alternateFirst && slot <= alternateLast {
+				found.directories = append(found.directories, directory)
 			}
 			if slot == 0 {
 				if found.directory != nil {

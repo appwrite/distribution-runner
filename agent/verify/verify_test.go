@@ -542,6 +542,8 @@ func TestResourceSeal(t *testing.T) {
 	link := sampleRoot + "Assets/link.txt"
 	framework := sampleRoot + sampleFramework + "/" + sampleFrameworkExecutable
 	other := testSlice(t, arm64, Spec{Identifier: testIdentifier + ".other", AdHoc: true}, sealed{})
+	frameworkFlipped := sampleFile(t, sampleFramework+"/"+sampleFrameworkExecutable)
+	frameworkFlipped[24] ^= 1
 	cases := []struct {
 		name    string
 		drop    func(string) bool
@@ -568,6 +570,23 @@ func TestResourceSeal(t *testing.T) {
 			drop:    named(link),
 			entries: []sampleEntry{{name: link, data: []byte("resource.txt")}},
 			reason:  "the code signature does not seal this symlink Assets/link.txt",
+		},
+		{
+			name:    "nested framework code changed after signing",
+			drop:    named(framework),
+			entries: []sampleEntry{{name: framework, data: frameworkFlipped}},
+			reason:  "nested code Frameworks/Kit.framework: the code signature does not seal page 0 of the executable",
+		},
+		{
+			name:    "file added to a nested framework after signing",
+			entries: []sampleEntry{{name: sampleRoot + sampleFramework + "/extra.txt", data: []byte("added")}},
+			reason:  "extra.txt is not sealed by CodeResources",
+		},
+		{
+			name:    "nested framework resource swapped after signing",
+			drop:    named(sampleRoot + sampleFramework + "/" + sampleFrameworkResource),
+			entries: []sampleEntry{{name: sampleRoot + sampleFramework + "/" + sampleFrameworkResource, data: []byte("swapped")}},
+			reason:  "the code signature does not seal this kit.txt",
 		},
 		{
 			name:    "nested framework with another cdhash",
@@ -597,6 +616,46 @@ func TestResourceSeal(t *testing.T) {
 				t.Fatalf("error %q does not say %q", err, test.reason)
 			}
 		})
+	}
+}
+
+func sampleFile(t *testing.T, name string) []byte {
+	t.Helper()
+	files, err := sampleFiles(testSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		if file.name == name {
+			return file.data
+		}
+	}
+	t.Fatalf("sample has no %s", name)
+	return nil
+}
+
+func TestResourceRuleMatchingIsBounded(t *testing.T) {
+	spec := testSpec()
+	spec.Files = map[string][]byte{}
+	for index := range 50 {
+		spec.Files[fmt.Sprintf("Resources/resource-%02d.txt", index)] = []byte("x")
+	}
+	unlisted := make([]sampleEntry, 50)
+	for index := range unlisted {
+		unlisted[index] = sampleEntry{name: fmt.Sprintf("%sAssets/.DS_Store-%02d/.DS_Store", sampleRoot, index), data: []byte("x")}
+	}
+	path := rewrite(t, writeSample(t, spec), nil, unlisted...)
+	ceiling := defaults
+	ceiling.matches = 100
+
+	result, err := verify(path, testExpected(), t.TempDir(), ceiling)
+
+	assertErrors(t, err, ErrUnsigned)
+	if result.Signed || !strings.Contains(err.Error(), "CodeResources rules need more than 100 pattern matches") {
+		t.Fatalf("verify = %v, want the rule matching budget to refuse it", err)
+	}
+	if _, err := verify(path, testExpected(), t.TempDir(), defaults); err != nil {
+		t.Fatalf("verify within the budget: %v", err)
 	}
 }
 

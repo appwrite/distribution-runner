@@ -5,9 +5,12 @@ import (
 	"bytes"
 	"crypto/sha1"
 	"crypto/sha256"
+	"debug/macho"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
+	"io/fs"
 	"maps"
 	"regexp"
 	"slices"
@@ -22,7 +25,20 @@ const (
 	alternateFirst = 0x1000
 	alternateLast  = 0x1004
 	defaultWeight  = 1
+	maximumNesting = 8
 )
+
+// sealWork counts the rule pattern matches one verification spends, so a hostile CodeResources cannot make it match
+// files against rules without end.
+type sealWork struct {
+	matches int
+	limit   int
+}
+
+func (w *sealWork) spend(count int) bool {
+	w.matches += count
+	return w.matches <= w.limit
+}
 
 // resourceRule is one CodeResources rule: files its pattern matches take its weight, and omit leaves them unsealed.
 type resourceRule struct {
@@ -35,11 +51,15 @@ type resourceRule struct {
 // reads files2 with rules2, or files with rules when there is no files2. Every listed file must be present, unless
 // optional, and match its hash, symlink target or nested code's cdhash; every other file must be omitted by its
 // highest-weight matching rule, an omit rule winning a tie. The main executable, Info.plist, embedded.mobileprovision,
-// _CodeSignature/ and the contents of nested code are sealed elsewhere.
-func (a *archive) resourceSeal(data []byte, executable string) (string, error) {
-	resources, err := decodeDictionary(data)
-	if err != nil {
-		return "_CodeSignature/CodeResources is not a property list", nil
+// _CodeSignature/ and the contents of nested code are sealed elsewhere. root is the bundle's path in the archive,
+// ending in "/", and data its CodeResources, nil when it has none.
+func (a *archive) resourceSeal(root string, data []byte, executable string, depth int, work *sealWork) (string, error) {
+	resources := map[string]any{}
+	if data != nil {
+		var err error
+		if resources, err = decodeDictionary(data); err != nil {
+			return "_CodeSignature/CodeResources is not a property list", nil
+		}
 	}
 	entries, rulesValue, strong := resources["files2"], resources["rules2"], true
 	if _, ok := entries.(map[string]any); !ok {
@@ -54,7 +74,7 @@ func (a *archive) resourceSeal(data []byte, executable string) (string, error) {
 	members := map[string]*zip.File{}
 	folders := map[string]bool{}
 	for _, entry := range a.files {
-		name, inside := strings.CutPrefix(entry.Name, a.root)
+		name, inside := strings.CutPrefix(entry.Name, root)
 		if !inside || name == "" || strings.HasSuffix(name, "/") {
 			continue
 		}
@@ -84,7 +104,7 @@ func (a *archive) resourceSeal(data []byte, executable string) (string, error) {
 		}
 		if cdhash, ok := entry["cdhash"]; ok {
 			nested = append(nested, path+"/")
-			if reason, err := a.nestedCode(members, path, cdhash); reason != "" || err != nil {
+			if reason, err := a.nestedCode(root, members, path, cdhash, depth, work); reason != "" || err != nil {
 				return reason, err
 			}
 			continue
@@ -123,6 +143,9 @@ func (a *archive) resourceSeal(data []byte, executable string) (string, error) {
 		if _, ok := listed[name]; ok || name == executable || name == "Info.plist" || name == "embedded.mobileprovision" ||
 			strings.HasPrefix(name, "_CodeSignature/") || slices.ContainsFunc(nested, func(prefix string) bool { return strings.HasPrefix(name, prefix) }) {
 			continue
+		}
+		if !work.spend(len(rules)) {
+			return fmt.Sprintf("CodeResources rules need more than %d pattern matches", work.limit), nil
 		}
 		if !omitted(rules, name) {
 			return name + " is not sealed by CodeResources", nil
@@ -178,40 +201,97 @@ func omitted(rules []resourceRule, path string) bool {
 	return best != nil && best.omit
 }
 
-// nestedCode says why the nested code at path, a file or a bundle whose Info.plist names its executable, does not
-// carry a code directory in its first slice that hashes to cdhash.
-func (a *archive) nestedCode(members map[string]*zip.File, path string, cdhash any) (string, error) {
+// nestedCode says why the nested code at path, a file or a bundle whose Info.plist names its executable, is not the
+// code CodeResources seals: the code directory in its first slice whose cdhash is the sealed one must hash its code
+// pages and seal its Info.plist, CodeResources and blobs, and a bundle's files must be the ones its CodeResources seals.
+func (a *archive) nestedCode(root string, members map[string]*zip.File, path string, cdhash any, depth int, work *sealWork) (string, error) {
+	if depth >= maximumNesting {
+		return fmt.Sprintf("nested code %s is nested more than %d levels deep", path, maximumNesting), nil
+	}
+	bundle := root + path + "/"
 	executable := path
+	var info []byte
 	if _, ok := members[path]; !ok {
 		missing := fmt.Sprintf("CodeResources seals nested code %s, which has no executable", path)
 		if _, ok := members[path+"/Info.plist"]; !ok {
 			return missing, nil
 		}
-		dictionary, _, err := a.plist(a.root + path + "/")
+		dictionary, data, err := a.plist(bundle)
 		if err != nil {
-			return fmt.Sprintf("%s/Info.plist is not a property list", path), nil
+			return "", err
 		}
 		name, _ := dictionary["CFBundleExecutable"].(string)
 		if _, ok := members[path+"/"+name]; name == "" || strings.Contains(name, "/") || !ok {
 			return missing, nil
 		}
-		executable = path + "/" + name
+		executable, info = path+"/"+name, data
 	}
 	mismatch := fmt.Sprintf("nested code %s does not match the cdhash CodeResources seals", path)
 	expected, ok := cdhash.([]byte)
 	if !ok {
 		return mismatch, nil
 	}
-	reader, size, release, err := a.executable(a.root + executable)
+	reader, size, release, err := a.executable(root + executable)
 	if err != nil {
 		return "", err
 	}
 	defer release()
 	found, err := signatures(reader, size, a.limits.signature, a.limits.architectures)
-	if err != nil || !found[0].present || !slices.ContainsFunc(found[0].cdhashes, func(candidate []byte) bool { return bytes.Equal(candidate, expected) }) {
+	if err != nil {
+		return "", fmt.Errorf("%w: nested code %s: %w", ErrExecutable, path, err)
+	}
+	index := slices.IndexFunc(found[0].directories, func(directory codeDirectory) bool {
+		candidate, ok := directory.cdhash()
+		return ok && bytes.Equal(candidate, expected)
+	})
+	if index < 0 {
 		return mismatch, nil
 	}
-	return "", nil
+	directory := found[0].directories[index]
+	slice, sliceSize, err := firstSlice(reader, size)
+	if err != nil {
+		return "", fmt.Errorf("%w: nested code %s: %w", ErrExecutable, path, err)
+	}
+	reason, err := codePages(slice, sliceSize, directory)
+	if err != nil {
+		return "", fmt.Errorf("%w: nested code %s: %w", ErrArchive, path, err)
+	}
+	var resources []byte
+	if info != nil {
+		resources, err = a.read(bundle+"_CodeSignature/CodeResources", a.limits.resources)
+		if errors.Is(err, fs.ErrNotExist) {
+			resources = nil
+		} else if err != nil {
+			return "", err
+		}
+	}
+	if reason == "" {
+		found[0].directory = &directory
+		reason = sealedFiles(found[0], info, resources)
+	}
+	if reason != "" {
+		return fmt.Sprintf("nested code %s: %s", path, reason), nil
+	}
+	if info == nil {
+		return "", nil
+	}
+	return a.resourceSeal(bundle, resources, strings.TrimPrefix(executable, path+"/"), depth+1, work)
+}
+
+// firstSlice returns the first slice of a universal Mach-O executable, or the whole of a thin one.
+func firstSlice(reader io.ReaderAt, size int64) (io.ReaderAt, int64, error) {
+	fat, err := macho.NewFatFile(reader)
+	if errors.Is(err, macho.ErrNotFat) {
+		return reader, size, nil
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(fat.Arches) == 0 {
+		return nil, 0, errors.New("universal binary has no slices")
+	}
+	first := fat.Arches[0]
+	return io.NewSectionReader(reader, int64(first.Offset), int64(first.Size)), int64(first.Size), nil
 }
 
 func symlink(file *zip.File) bool {

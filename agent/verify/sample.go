@@ -228,6 +228,7 @@ const (
 	sampleOptional            = "Assets/optional.txt"
 	sampleFramework           = "Frameworks/Kit.framework"
 	sampleFrameworkExecutable = "Kit"
+	sampleFrameworkResource   = "kit.txt"
 )
 
 var sampleSymlinks = map[string]string{"Assets/link.txt": "resource.txt"}
@@ -258,13 +259,26 @@ func sampleFiles(spec Spec) ([]sampleEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	executable, err := machOSlice(arm64, Spec{Identifier: spec.Identifier + ".kit", AdHoc: true}, sealed{})
+	resource := []byte("kit\n")
+	weak, strong := sha1.Sum(resource), sha256.Sum256(resource)
+	resources, err := encodeXML(map[string]any{
+		"files":  map[string]any{sampleFrameworkResource: weak[:]},
+		"files2": map[string]any{sampleFrameworkResource: map[string]any{"hash": weak[:], "hash2": strong[:]}},
+		"rules":  sampleRules,
+		"rules2": sampleRules,
+	})
+	if err != nil {
+		return nil, err
+	}
+	executable, err := machOSlice(arm64, Spec{Identifier: spec.Identifier + ".kit", AdHoc: true}, sealed{info: info, resources: resources})
 	if err != nil {
 		return nil, err
 	}
 	files = append(files,
 		sampleEntry{name: sampleFramework + "/Info.plist", mode: 0o644, data: info},
 		sampleEntry{name: sampleFramework + "/" + sampleFrameworkExecutable, mode: 0o755, data: executable},
+		sampleEntry{name: sampleFramework + "/" + sampleFrameworkResource, mode: 0o644, data: resource},
+		sampleEntry{name: sampleFramework + "/_CodeSignature/CodeResources", mode: 0o644, data: resources},
 	)
 	for _, name := range slices.Sorted(maps.Keys(spec.Files)) {
 		files = append(files, sampleEntry{name: name, mode: 0o644, data: spec.Files[name]})
@@ -300,7 +314,7 @@ func sampleResources(files []sampleEntry) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	cdhash := found[0].cdhashes[0]
+	cdhash, _ := found[0].directories[0].cdhash()
 	files2[sampleFramework] = map[string]any{"cdhash": cdhash, "requirement": fmt.Sprintf(`cdhash H"%x"`, cdhash)}
 	return encodeXML(map[string]any{"files": legacy, "files2": files2, "rules": sampleRules, "rules2": sampleRules})
 }

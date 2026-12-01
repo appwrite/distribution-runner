@@ -88,6 +88,7 @@ type limits struct {
 	executable    int64
 	signature     int64
 	resources     int64
+	matches       int
 	entitlements  int
 	architectures uint32
 }
@@ -104,6 +105,7 @@ var defaults = limits{
 	executable:    1 << 30,
 	signature:     16 << 20,
 	resources:     16 << 20,
+	matches:       1 << 22,
 	entitlements:  1 << 20,
 	architectures: 8,
 }
@@ -475,7 +477,7 @@ func (a *archive) unsigned(found []signature, bundle bundleInfo, trusted [][]byt
 			return "the code signing certificate is not one of the lease profile's DeveloperCertificates", nil
 		}
 	}
-	return a.resourceSeal(resources, bundle.executable)
+	return a.resourceSeal(a.root, resources, bundle.executable, 0, &sealWork{limit: a.limits.matches})
 }
 
 // sealedFiles says why a slice's code directory does not seal Info.plist, CodeResources and the blobs in its special
@@ -487,7 +489,8 @@ func sealedFiles(slice signature, info []byte, resources []byte) string {
 		name string
 		data []byte
 	}{{infoSlot, "Info.plist", info}, {resourcesSlot, "_CodeSignature/CodeResources", resources}} {
-		if !bytes.Equal(directory.sealed(file.slot), directory.digest(file.data)) {
+		sealed := directory.sealed(file.slot)
+		if (file.data == nil && sealed != nil) || (file.data != nil && !bytes.Equal(sealed, directory.digest(file.data))) {
 			return "the code signature does not seal this " + file.name
 		}
 	}
