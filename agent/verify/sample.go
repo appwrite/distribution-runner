@@ -2,16 +2,22 @@ package verify
 
 import (
 	"archive/zip"
+	"bytes"
 	"crypto/ed25519"
+	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha512"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/binary"
+	"fmt"
 	"io/fs"
+	"maps"
 	"math/big"
 	"os"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -42,6 +48,8 @@ type Spec struct {
 	Unsigned bool
 	// ExtraApp adds a second Payload/*.app.
 	ExtraApp bool
+	// Files are extra files of the bundle by path inside the .app, written and sealed in CodeResources.
+	Files map[string][]byte
 }
 
 const (
@@ -147,6 +155,9 @@ func sampleEntries(spec Spec) ([]sampleEntry, error) {
 		{name: sampleRoot + "_CodeSignature/CodeResources", mode: 0o644, data: seal.resources},
 		{name: sampleRoot + "Info.plist", mode: 0o644, data: seal.info},
 	}
+	for _, file := range seal.files {
+		entries = append(entries, sampleEntry{name: sampleRoot + file.name, mode: file.mode, data: file.data})
+	}
 	executable, err := sampleExecutable(spec, seal)
 	if err != nil {
 		return nil, err
@@ -164,7 +175,8 @@ func sampleEntries(spec Spec) ([]sampleEntry, error) {
 	return entries, nil
 }
 
-// sampleSeal returns the Info.plist, CodeResources and entitlements a sample's code signature seals.
+// sampleSeal returns the Info.plist, CodeResources and entitlements a sample's code signature seals, and the bundle
+// files CodeResources seals: resources, an optional one, a symlink, a nested framework and spec.Files.
 func sampleSeal(spec Spec) (sealed, error) {
 	info := map[string]any{
 		"CFBundleIdentifier":         spec.Identifier,
@@ -196,23 +208,110 @@ func sampleSeal(spec Spec) (sealed, error) {
 	if err != nil {
 		return sealed{}, err
 	}
-	infoHash := sha256.Sum256(infoData)
-	resources, err := encodeXML(map[string]any{
-		"files":  map[string]any{},
-		"files2": map[string]any{"Info.plist": map[string]any{"hash2": infoHash[:]}},
-	})
+	files, err := sampleFiles(spec)
 	if err != nil {
 		return sealed{}, err
 	}
-	return sealed{info: infoData, resources: resources, entitlements: entitlementsData}, nil
+	sealedFiles := append([]sampleEntry{{name: "Info.plist", mode: 0o644, data: infoData}}, files...)
+	if spec.Profile != nil {
+		sealedFiles = append(sealedFiles, sampleEntry{name: "embedded.mobileprovision", mode: 0o644, data: spec.Profile})
+	}
+	resources, err := sampleResources(sealedFiles)
+	if err != nil {
+		return sealed{}, err
+	}
+	return sealed{info: infoData, resources: resources, entitlements: entitlementsData, files: files}, nil
+}
+
+// Bundle files every sample carries besides Info.plist, the executable, the profile and the signature.
+const (
+	sampleOptional            = "Assets/optional.txt"
+	sampleFramework           = "Frameworks/Kit.framework"
+	sampleFrameworkExecutable = "Kit"
+)
+
+var sampleSymlinks = map[string]string{"Assets/link.txt": "resource.txt"}
+
+// sampleRules are the resource rules Xcode writes for an iOS app.
+var sampleRules = map[string]any{
+	"^.*":                true,
+	`^.*\.lproj/`:        map[string]any{"optional": true, "weight": 1000.0},
+	`^(.*/)?\.DS_Store$`: map[string]any{"omit": true, "weight": 2000.0},
+	`^Info\.plist$`:      map[string]any{"omit": true, "weight": 20.0},
+	`^(Frameworks|SharedFrameworks|PlugIns|Plug-ins|XPCServices|Helpers|MacOS|Library/(Automator|Spotlight|LoginItems))/`: map[string]any{"nested": true, "weight": 10.0},
+}
+
+func sampleFiles(spec Spec) ([]sampleEntry, error) {
+	files := []sampleEntry{
+		{name: "Base.lproj/Main.strings", mode: 0o644, data: []byte(`"title" = "Distribution";` + "\n")},
+		{name: "Assets/resource.txt", mode: 0o644, data: []byte("resource\n")},
+		{name: sampleOptional, mode: 0o644, data: []byte("optional\n")},
+	}
+	for _, name := range slices.Sorted(maps.Keys(sampleSymlinks)) {
+		files = append(files, sampleEntry{name: name, mode: fs.ModeSymlink | 0o777, data: []byte(sampleSymlinks[name])})
+	}
+	info, err := encodeBinary(map[string]any{
+		"CFBundleExecutable":  sampleFrameworkExecutable,
+		"CFBundleIdentifier":  spec.Identifier + ".kit",
+		"CFBundlePackageType": "FMWK",
+	})
+	if err != nil {
+		return nil, err
+	}
+	executable, err := machOSlice(arm64, Spec{Identifier: spec.Identifier + ".kit", AdHoc: true}, sealed{})
+	if err != nil {
+		return nil, err
+	}
+	files = append(files,
+		sampleEntry{name: sampleFramework + "/Info.plist", mode: 0o644, data: info},
+		sampleEntry{name: sampleFramework + "/" + sampleFrameworkExecutable, mode: 0o755, data: executable},
+	)
+	for _, name := range slices.Sorted(maps.Keys(spec.Files)) {
+		files = append(files, sampleEntry{name: name, mode: 0o644, data: spec.Files[name]})
+	}
+	return files, nil
+}
+
+// sampleResources writes the CodeResources that seals files: each regular file by its SHA-1 and SHA-256, the symlinks
+// by their targets and the framework by the cdhash of its executable, with Xcode's rules.
+func sampleResources(files []sampleEntry) ([]byte, error) {
+	files2 := map[string]any{}
+	legacy := map[string]any{}
+	for _, file := range files {
+		switch {
+		case file.mode&fs.ModeSymlink != 0:
+			files2[file.name] = map[string]any{"symlink": string(file.data)}
+		case strings.HasPrefix(file.name, sampleFramework+"/"):
+		default:
+			weak, strong := sha1.Sum(file.data), sha256.Sum256(file.data)
+			entry := map[string]any{"hash": weak[:], "hash2": strong[:]}
+			legacy[file.name] = weak[:]
+			if file.name == sampleOptional {
+				entry["optional"] = true
+				legacy[file.name] = map[string]any{"hash": weak[:], "optional": true}
+			}
+			files2[file.name] = entry
+		}
+	}
+	executable := files[slices.IndexFunc(files, func(file sampleEntry) bool {
+		return file.name == sampleFramework+"/"+sampleFrameworkExecutable
+	})].data
+	found, err := signatures(bytes.NewReader(executable), int64(len(executable)), defaults.signature, defaults.architectures)
+	if err != nil {
+		return nil, err
+	}
+	cdhash := found[0].cdhashes[0]
+	files2[sampleFramework] = map[string]any{"cdhash": cdhash, "requirement": fmt.Sprintf(`cdhash H"%x"`, cdhash)}
+	return encodeXML(map[string]any{"files": legacy, "files2": files2, "rules": sampleRules, "rules2": sampleRules})
 }
 
 // sealed is what a code signature binds besides the code: the special slots hash Info.plist, CodeResources and the
-// entitlements blob.
+// entitlements blob, and CodeResources seals files.
 type sealed struct {
 	info         []byte
 	resources    []byte
 	entitlements []byte
+	files        []sampleEntry
 }
 
 func sampleExecutable(spec Spec, seal sealed) ([]byte, error) {
@@ -220,18 +319,18 @@ func sampleExecutable(spec Spec, seal sealed) ([]byte, error) {
 	if spec.Universal {
 		images = append(images, amd64)
 	}
-	slices := make([]machOImage, 0, len(images))
+	built := make([]machOImage, 0, len(images))
 	for _, target := range images {
 		data, err := machOSlice(target, spec, seal)
 		if err != nil {
 			return nil, err
 		}
-		slices = append(slices, machOImage{target: target, data: data})
+		built = append(built, machOImage{target: target, data: data})
 	}
 	if !spec.Universal {
-		return slices[0].data, nil
+		return built[0].data, nil
 	}
-	return universal(slices), nil
+	return universal(built), nil
 }
 
 // machOSlice writes a 64-bit MH_EXECUTE header and, unless spec.Unsigned, one LC_CODE_SIGNATURE whose superblob

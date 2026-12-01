@@ -475,7 +475,7 @@ func (a *archive) unsigned(found []signature, bundle bundleInfo, trusted [][]byt
 			return "the code signing certificate is not one of the lease profile's DeveloperCertificates", nil
 		}
 	}
-	return "", nil
+	return a.resourceSeal(resources, bundle.executable)
 }
 
 // sealedFiles says why a slice's code directory does not seal Info.plist, CodeResources and the blobs in its special

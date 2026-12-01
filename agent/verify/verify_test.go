@@ -537,6 +537,69 @@ func TestTruncatedCodeDirectoryIsRefused(t *testing.T) {
 	}
 }
 
+func TestResourceSeal(t *testing.T) {
+	resource := sampleRoot + "Assets/resource.txt"
+	link := sampleRoot + "Assets/link.txt"
+	framework := sampleRoot + sampleFramework + "/" + sampleFrameworkExecutable
+	other := testSlice(t, arm64, Spec{Identifier: testIdentifier + ".other", AdHoc: true}, sealed{})
+	cases := []struct {
+		name    string
+		drop    func(string) bool
+		entries []sampleEntry
+		reason  string
+	}{
+		{name: "untouched"},
+		{name: "missing optional resource", drop: named(sampleRoot + sampleOptional)},
+		{name: "added file the rules omit", entries: []sampleEntry{{name: sampleRoot + "Assets/.DS_Store", data: []byte("added")}}},
+		{
+			name:    "resource swapped after signing",
+			drop:    named(resource),
+			entries: []sampleEntry{{name: resource, data: []byte("swapped\n")}},
+			reason:  "the code signature does not seal this Assets/resource.txt",
+		},
+		{name: "sealed resource missing", drop: named(resource), reason: "CodeResources seals Assets/resource.txt, which is missing"},
+		{
+			name:    "file added after signing",
+			entries: []sampleEntry{{name: sampleRoot + "Assets/extra.txt", data: []byte("added")}},
+			reason:  "Assets/extra.txt is not sealed by CodeResources",
+		},
+		{
+			name:    "symlink replaced by a file",
+			drop:    named(link),
+			entries: []sampleEntry{{name: link, data: []byte("resource.txt")}},
+			reason:  "the code signature does not seal this symlink Assets/link.txt",
+		},
+		{
+			name:    "nested framework with another cdhash",
+			drop:    named(framework),
+			entries: []sampleEntry{{name: framework, data: other}},
+			reason:  "nested code Frameworks/Kit.framework does not match the cdhash CodeResources seals",
+		},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			path := writeSample(t, testSpec())
+			if test.drop != nil || test.entries != nil {
+				path = rewrite(t, path, test.drop, test.entries...)
+			}
+			result, err := IPA(path, testExpected(), t.TempDir())
+			if test.reason == "" {
+				if err != nil || !result.Signed {
+					t.Fatalf("verify = %v, signed %v, want a signed ipa", err, result.Signed)
+				}
+				return
+			}
+			assertErrors(t, err, ErrUnsigned)
+			if result.Signed {
+				t.Fatal("ipa whose resources differ from CodeResources reported signed")
+			}
+			if !strings.Contains(err.Error(), test.reason) {
+				t.Fatalf("error %q does not say %q", err, test.reason)
+			}
+		})
+	}
+}
+
 func TestForgedSignatureIsUnsigned(t *testing.T) {
 	spec := testSpec()
 	spec.ForgeCMS = true
@@ -604,11 +667,13 @@ func TestNestedProfiles(t *testing.T) {
 	}
 	for name, test := range cases {
 		t.Run(name, func(t *testing.T) {
-			entries := []sampleEntry{{name: widgetRoot + "embedded.mobileprovision", data: test.profile}}
+			spec := testSpec()
+			widget := strings.TrimPrefix(widgetRoot, sampleRoot)
+			spec.Files = map[string][]byte{widget + "embedded.mobileprovision": test.profile}
 			if test.info != nil {
-				entries = append(entries, sampleEntry{name: widgetRoot + "Info.plist", data: test.info})
+				spec.Files[widget+"Info.plist"] = test.info
 			}
-			path := rewrite(t, writeSample(t, testSpec()), nil, entries...)
+			path := writeSample(t, spec)
 			_, err := IPA(path, testExpected(), t.TempDir())
 			if test.errors == nil {
 				if err != nil {
@@ -921,11 +986,12 @@ func TestMissingFile(t *testing.T) {
 }
 
 func TestCentralDirectoryBudget(t *testing.T) {
-	entries := make([]sampleEntry, 200)
-	for index := range entries {
-		entries[index] = sampleEntry{name: fmt.Sprintf("Payload/App.app/Resources/resource-%03d.txt", index), data: []byte("x")}
+	spec := testSpec()
+	spec.Files = map[string][]byte{}
+	for index := range 200 {
+		spec.Files[fmt.Sprintf("Resources/resource-%03d.txt", index)] = []byte("x")
 	}
-	path := rewrite(t, writeSample(t, testSpec()), nil, entries...)
+	path := writeSample(t, spec)
 	ceiling := defaults
 	ceiling.directory = 8 << 10
 

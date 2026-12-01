@@ -428,7 +428,8 @@ func assertFailure(t *testing.T, err error, reason string) *failure {
 	return failed
 }
 
-// padded builds the sample IPA and adds an incompressible resource so the upload needs two chunks.
+// padded builds the sample IPA and adds an incompressible .DS_Store, which the resource rules leave unsealed, so the
+// upload needs two chunks.
 func padded(ctx context.Context, work string) error {
 	if err := Sample(ctx, work); err != nil {
 		return err
@@ -446,7 +447,7 @@ func padded(ctx context.Context, work string) error {
 			return err
 		}
 	}
-	resource, err := writer.CreateHeader(&zip.FileHeader{Name: "Payload/App.app/Assets.car", Method: zip.Store})
+	resource, err := writer.CreateHeader(&zip.FileHeader{Name: "Payload/App.app/.DS_Store", Method: zip.Store})
 	if err != nil {
 		return err
 	}
