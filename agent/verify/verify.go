@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -212,6 +213,7 @@ type archive struct {
 	size    int64
 	files   []*zip.File
 	entries map[string]*zip.File
+	names   []string
 	root    string
 	spool   string
 	limits  limits
@@ -253,7 +255,8 @@ func open(reader io.ReaderAt, size int64, spool string, limits limits) (*archive
 	for application := range applications {
 		root = "Payload/" + application + "/"
 	}
-	return &archive{reader: reader, size: size, files: zipped.File, entries: entries, root: root, spool: spool, limits: limits}, nil
+	names := slices.Sorted(maps.Keys(entries))
+	return &archive{reader: reader, size: size, files: zipped.File, entries: entries, names: names, root: root, spool: spool, limits: limits}, nil
 }
 
 var errDirectory = errors.New("verify: central directory read budget exhausted")

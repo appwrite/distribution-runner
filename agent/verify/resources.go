@@ -14,6 +14,7 @@ import (
 	"maps"
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
 )
 
@@ -73,12 +74,15 @@ func (a *archive) resourceSeal(root string, data []byte, executable string, dept
 
 	members := map[string]*zip.File{}
 	folders := map[string]bool{}
-	for _, entry := range a.files {
-		name, inside := strings.CutPrefix(entry.Name, root)
-		if !inside || name == "" || strings.HasSuffix(name, "/") {
+	for _, full := range a.names[sort.SearchStrings(a.names, root):] {
+		name, inside := strings.CutPrefix(full, root)
+		if !inside {
+			break
+		}
+		if name == "" || strings.HasSuffix(name, "/") {
 			continue
 		}
-		members[name] = entry
+		members[name] = a.entries[full]
 		for index := range len(name) {
 			if name[index] == '/' {
 				folders[name[:index]] = true
@@ -202,8 +206,9 @@ func omitted(rules []resourceRule, path string) bool {
 }
 
 // nestedCode says why the nested code at path, a file or a bundle whose Info.plist names its executable, is not the
-// code CodeResources seals: the code directory in its first slice whose cdhash is the sealed one must hash its code
-// pages and seal its Info.plist, CodeResources and blobs, and a bundle's files must be the ones its CodeResources seals.
+// code CodeResources seals: it must be thin, since a cdhash seals one slice, its code directory whose cdhash is the
+// sealed one must hash its code pages and seal its Info.plist, CodeResources and blobs, and a bundle's files must be the
+// ones its CodeResources seals.
 func (a *archive) nestedCode(root string, members map[string]*zip.File, path string, cdhash any, depth int, work *sealWork) (string, error) {
 	if depth >= maximumNesting {
 		return fmt.Sprintf("nested code %s is nested more than %d levels deep", path, maximumNesting), nil
@@ -239,6 +244,9 @@ func (a *archive) nestedCode(root string, members map[string]*zip.File, path str
 	found, err := signatures(reader, size, a.limits.signature, a.limits.architectures)
 	if err != nil {
 		return "", fmt.Errorf("%w: nested code %s: %w", ErrExecutable, path, err)
+	}
+	if len(found) != 1 {
+		return fmt.Sprintf("nested code %s is a universal binary of %d slices, and CodeResources seals only one", path, len(found)), nil
 	}
 	index := slices.IndexFunc(found[0].directories, func(directory codeDirectory) bool {
 		candidate, ok := directory.cdhash()

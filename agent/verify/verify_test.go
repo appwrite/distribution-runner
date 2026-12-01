@@ -544,6 +544,10 @@ func TestResourceSeal(t *testing.T) {
 	other := testSlice(t, arm64, Spec{Identifier: testIdentifier + ".other", AdHoc: true}, sealed{})
 	frameworkFlipped := sampleFile(t, sampleFramework+"/"+sampleFrameworkExecutable)
 	frameworkFlipped[24] ^= 1
+	frameworkUniversal := universal([]machOImage{
+		{target: arm64, data: sampleFile(t, sampleFramework+"/"+sampleFrameworkExecutable)},
+		{target: amd64, data: testSlice(t, amd64, Spec{Identifier: testIdentifier + ".kit", AdHoc: true}, sealed{})},
+	})
 	cases := []struct {
 		name    string
 		drop    func(string) bool
@@ -576,6 +580,12 @@ func TestResourceSeal(t *testing.T) {
 			drop:    named(framework),
 			entries: []sampleEntry{{name: framework, data: frameworkFlipped}},
 			reason:  "nested code Frameworks/Kit.framework: the code signature does not seal page 0 of the executable",
+		},
+		{
+			name:    "nested framework made universal after signing",
+			drop:    named(framework),
+			entries: []sampleEntry{{name: framework, data: frameworkUniversal}},
+			reason:  "nested code Frameworks/Kit.framework is a universal binary of 2 slices, and CodeResources seals only one",
 		},
 		{
 			name:    "file added to a nested framework after signing",
