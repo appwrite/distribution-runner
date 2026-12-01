@@ -283,7 +283,11 @@ func (a *archive) nestedCode(root string, members map[string]*zip.File, path str
 	if info == nil {
 		return "", nil
 	}
-	return a.resourceSeal(bundle, resources, strings.TrimPrefix(executable, path+"/"), depth+1, work)
+	reason, err = a.resourceSeal(bundle, resources, strings.TrimPrefix(executable, path+"/"), depth+1, work)
+	if reason != "" {
+		reason = fmt.Sprintf("nested code %s: %s", path, reason)
+	}
+	return reason, err
 }
 
 // firstSlice returns the first slice of a universal Mach-O executable, or the whole of a thin one.

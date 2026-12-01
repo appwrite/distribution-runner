@@ -590,13 +590,13 @@ func TestResourceSeal(t *testing.T) {
 		{
 			name:    "file added to a nested framework after signing",
 			entries: []sampleEntry{{name: sampleRoot + sampleFramework + "/extra.txt", data: []byte("added")}},
-			reason:  "extra.txt is not sealed by CodeResources",
+			reason:  "nested code Frameworks/Kit.framework: extra.txt is not sealed by CodeResources",
 		},
 		{
 			name:    "nested framework resource swapped after signing",
 			drop:    named(sampleRoot + sampleFramework + "/" + sampleFrameworkResource),
 			entries: []sampleEntry{{name: sampleRoot + sampleFramework + "/" + sampleFrameworkResource, data: []byte("swapped")}},
-			reason:  "the code signature does not seal this kit.txt",
+			reason:  "nested code Frameworks/Kit.framework: the code signature does not seal this kit.txt",
 		},
 		{
 			name:    "nested framework with another cdhash",
