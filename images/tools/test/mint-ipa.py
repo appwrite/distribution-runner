@@ -56,6 +56,27 @@ DER_SET = 0x31
 DER_ENTITLEMENTS_ENVELOPE = 0x70
 DER_ENTITLEMENTS_DICTIONARY = 0xB0
 
+FRAMEWORK = 'Frameworks/Kit.framework'
+FRAMEWORK_EXECUTABLE = 'Kit'
+CDHASH_BYTES = 20
+SYMLINK_MODE = 0o120777
+RESOURCES = {
+    'Base.lproj/Main.strings': b'"title" = "Distribution";\n',
+    'Assets/resource.txt': b'resource\n',
+    'Assets/optional.txt': b'optional\n',
+}
+OPTIONAL_RESOURCES = {'Assets/optional.txt'}
+SYMLINKS = {'Assets/link.txt': 'resource.txt'}
+RESOURCE_RULES = {
+    '^.*': True,
+    '^.*\\.lproj/': {'optional': True, 'weight': 1000.0},
+    '^(.*/)?\\.DS_Store$': {'omit': True, 'weight': 2000.0},
+    '^Info\\.plist$': {'omit': True, 'weight': 20.0},
+    '^(Frameworks|SharedFrameworks|PlugIns|Plug-ins|XPCServices|Helpers|MacOS|Library/(Automator|Spotlight|LoginItems))/': {
+        'nested': True, 'weight': 10.0,
+    },
+}
+
 
 class Authority:
     def __init__(self, certificate, key):
@@ -211,6 +232,43 @@ def executable(options, directory, leaf, chain, info, resources, granted):
     return universal(thin) if options.universal else thin
 
 
+def framework(identifier):
+    header = struct.pack('<IiiIIIII', THIN_MAGIC_64, ARM64_CPU_TYPE, ARM64_CPU_SUBTYPE, 0x6, 1, 16, 0, 0)
+    command = struct.pack('<IIII', CODE_SIGNATURE_COMMAND, 16, PAGE_SIZE, SIGNATURE_RESERVED_BYTES)
+    prefix = header + command
+    code = prefix + ARM64_NOP * ((PAGE_SIZE - len(prefix)) // len(ARM64_NOP))
+    directory_blob = code_directory(f'{identifier}.kit', '', True, code, {})
+    signature = superblob([(CODE_DIRECTORY_SLOT, directory_blob)])
+    info = plistlib.dumps({
+        'CFBundleExecutable': FRAMEWORK_EXECUTABLE,
+        'CFBundleIdentifier': f'{identifier}.kit',
+        'CFBundlePackageType': 'FMWK',
+    }, fmt=plistlib.FMT_BINARY)
+    executable = code + signature + bytes(SIGNATURE_RESERVED_BYTES - len(signature))
+    return info, executable, hashlib.sha256(directory_blob).digest()[:CDHASH_BYTES]
+
+
+def code_resources(files, framework_cdhash):
+    files2 = {}
+    for name, content in files.items():
+        entry = {'hash': hashlib.sha1(content).digest(), 'hash2': hashlib.sha256(content).digest()}
+        if name in OPTIONAL_RESOURCES:
+            entry['optional'] = True
+        files2[name] = entry
+    for name, target in SYMLINKS.items():
+        files2[name] = {'symlink': target}
+    files2[FRAMEWORK] = {'cdhash': framework_cdhash, 'requirement': f'cdhash H"{framework_cdhash.hex()}"'}
+    return plistlib.dumps({
+        'files': {
+            name: {'hash': entry['hash'], 'optional': True} if entry.get('optional') else entry['hash']
+            for name, entry in files2.items() if 'hash' in entry
+        },
+        'files2': files2,
+        'rules': RESOURCE_RULES,
+        'rules2': RESOURCE_RULES,
+    })
+
+
 def expiry(value):
     if value is None:
         return datetime.datetime.now(datetime.UTC).replace(microsecond=0, tzinfo=None) + datetime.timedelta(days=365)
@@ -295,16 +353,17 @@ def mint(options, directory):
         'UIDeviceFamily': [1, 2],
     }, fmt=plistlib.FMT_BINARY)
 
-    files = {'Info.plist': info}
+    files = {'Info.plist': info, **RESOURCES}
     if not options.no_profile:
         files['embedded.mobileprovision'] = profile
-    resources = plistlib.dumps({
-        'files': {name: hashlib.sha1(content).digest() for name, content in files.items()},
-        'files2': {name: {'hash2': hashlib.sha256(content).digest()} for name, content in files.items()},
-    })
+    framework_info, framework_executable, framework_cdhash = framework(options.identifier)
+    resources = code_resources(files, framework_cdhash)
     granted = entitlements(options.team, options.identifier)
     files[options.name] = executable(options, directory, leaf, options.ca_cert, info, resources, granted)
     files['_CodeSignature/CodeResources'] = resources
+    files[f'{FRAMEWORK}/Info.plist'] = framework_info
+    files[f'{FRAMEWORK}/{FRAMEWORK_EXECUTABLE}'] = framework_executable
+    executables = {options.name, f'{FRAMEWORK}/{FRAMEWORK_EXECUTABLE}'}
 
     root = f'Payload/{options.name}.app/'
     partial = os.path.join(os.path.dirname(os.path.abspath(options.out)), f'.{os.path.basename(options.out)}.partial')
@@ -312,8 +371,12 @@ def mint(options, directory):
         for name, content in files.items():
             entry = zipfile.ZipInfo(root + name, TIMESTAMP)
             entry.compress_type = zipfile.ZIP_DEFLATED
-            entry.external_attr = (0o755 if name == options.name else 0o644) << 16
+            entry.external_attr = (0o755 if name in executables else 0o644) << 16
             archive.writestr(entry, content)
+        for name, target in SYMLINKS.items():
+            entry = zipfile.ZipInfo(root + name, TIMESTAMP)
+            entry.external_attr = SYMLINK_MODE << 16
+            archive.writestr(entry, target)
     os.replace(partial, options.out)
 
     if options.leaf_out:

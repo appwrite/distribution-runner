@@ -759,6 +759,76 @@ PYTHON
   assert_missing "$WORKSPACE/output/result.json"
 }
 
+@test 'inspect: an IPA with a resource swapped after signing is rejected with 3' {
+  local ipa=$BATS_TEST_TMPDIR/app.ipa
+  mint "$BATS_TEST_TMPDIR/original.ipa" --team "$TEAM"
+  tamper swap-resource "$BATS_TEST_TMPDIR/original.ipa" "$ipa"
+
+  inspect ipa "$ipa"
+
+  assert_status 3
+  assert_stderr_contains 'the code signature does not seal this Assets/resource.txt'
+  assert_missing "$WORKSPACE/output/result.json"
+}
+
+@test 'inspect: an IPA with a sealed resource that is missing is rejected with 3' {
+  local ipa=$BATS_TEST_TMPDIR/app.ipa
+  mint "$BATS_TEST_TMPDIR/original.ipa" --team "$TEAM"
+  tamper drop-resource "$BATS_TEST_TMPDIR/original.ipa" "$ipa"
+
+  inspect ipa "$ipa"
+
+  assert_status 3
+  assert_stderr_contains 'CodeResources seals Assets/resource.txt, which is missing'
+  assert_missing "$WORKSPACE/output/result.json"
+}
+
+@test 'inspect: an IPA with a resource added after signing is rejected with 3' {
+  local ipa=$BATS_TEST_TMPDIR/app.ipa
+  mint "$BATS_TEST_TMPDIR/original.ipa" --team "$TEAM"
+  tamper add-resource "$BATS_TEST_TMPDIR/original.ipa" "$ipa"
+
+  inspect ipa "$ipa"
+
+  assert_status 3
+  assert_stderr_contains 'Assets/extra.txt is not sealed by CodeResources'
+  assert_missing "$WORKSPACE/output/result.json"
+}
+
+@test 'inspect: an IPA with a nested framework whose cdhash differs from the sealed one is rejected with 3' {
+  local ipa=$BATS_TEST_TMPDIR/app.ipa
+  mint "$BATS_TEST_TMPDIR/original.ipa" --team "$TEAM"
+  tamper nested-cdhash "$BATS_TEST_TMPDIR/original.ipa" "$ipa"
+
+  inspect ipa "$ipa"
+
+  assert_status 3
+  assert_stderr_contains 'nested code Frameworks/Kit.framework does not match the cdhash CodeResources seals'
+  assert_missing "$WORKSPACE/output/result.json"
+}
+
+@test 'inspect: an IPA with a missing optional resource is reported signed' {
+  local ipa=$BATS_TEST_TMPDIR/app.ipa
+  mint "$BATS_TEST_TMPDIR/original.ipa" --team "$TEAM"
+  tamper drop-optional "$BATS_TEST_TMPDIR/original.ipa" "$ipa"
+
+  inspect ipa "$ipa"
+
+  assert_inspected "$ipa"
+  assert_json "$WORKSPACE/output/result.json" true signed
+}
+
+@test 'inspect: an IPA with an added file the rules omit is reported signed' {
+  local ipa=$BATS_TEST_TMPDIR/app.ipa
+  mint "$BATS_TEST_TMPDIR/original.ipa" --team "$TEAM"
+  tamper add-ds-store "$BATS_TEST_TMPDIR/original.ipa" "$ipa"
+
+  inspect ipa "$ipa"
+
+  assert_inspected "$ipa"
+  assert_json "$WORKSPACE/output/result.json" true signed
+}
+
 @test 'inspect: a CodeDirectory identifier other than CFBundleIdentifier is rejected with 3' {
   local ipa=$BATS_TEST_TMPDIR/app.ipa
   mint "$ipa" --team "$TEAM" --code-identifier io.appwrite.distribution.other

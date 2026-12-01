@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import plistlib
+import re
 import struct
 import subprocess
 import sys
@@ -22,6 +23,7 @@ PROFILE_SIGNER_ISSUER = 'C=US,O=Apple Inc.,OU=Certification Authority,CN=Apple i
 MAX_PLIST_BYTES = 1 << 20
 MAX_PROFILE_BYTES = 1 << 20
 MAX_RESOURCES_BYTES = 16 << 20
+MAX_SYMLINK_BYTES = 4096
 MAX_LOAD_COMMANDS_BYTES = 1 << 20
 MAX_SIGNATURE_BYTES = 64 << 20
 CHUNK_BYTES = 1 << 20
@@ -45,6 +47,10 @@ RESOURCES_SLOT = 3
 ENTITLEMENTS_SLOT = 5
 DER_ENTITLEMENTS_SLOT = 7
 CMS_SLOT = 0x10000
+ALTERNATE_DIRECTORY_SLOTS = range(0x1000, 0x1005)
+CDHASH_BYTES = 20
+FILE_TYPE_MASK = 0o170000
+SYMLINK_TYPE = 0o120000
 BLOB_HEADER_BYTES = 8
 CODE_DIRECTORY_HEADER_BYTES = 40
 ADHOC_FLAG = 0x2
@@ -80,6 +86,12 @@ class Directory(NamedTuple):
     code_count: int
     code_limit: int
     page_size: int
+
+
+class Rule(NamedTuple):
+    pattern: re.Pattern
+    weight: float
+    omit: bool
 
 
 class Stream:
@@ -276,6 +288,115 @@ def bind(directory, slots, info_data, info, resources_data):
             raise Invalid(f'the code signature does not seal these {name}')
 
 
+def resource_rules(value):
+    parsed = []
+    for pattern, rule in (value.items() if isinstance(value, dict) else ()):
+        if rule is True:
+            rule = {}
+        if not isinstance(rule, dict):
+            continue
+        weight = rule.get('weight', 1)
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)):
+            raise Invalid(f'CodeResources rule {pattern} has a weight that is not a number')
+        try:
+            compiled = re.compile(pattern)
+        except re.error:
+            raise Invalid(f'CodeResources rule {pattern} is not a supported pattern') from None
+        parsed.append(Rule(compiled, float(weight), rule.get('omit') is True))
+    return parsed
+
+
+def omitted(rules, path):
+    matching = [rule for rule in rules if rule.pattern.search(path)]
+    best = max(matching, key=lambda rule: (rule.weight, rule.omit), default=None)
+    return best is not None and best.omit
+
+
+def symlink(info):
+    return (info.external_attr >> 16) & FILE_TYPE_MASK == SYMLINK_TYPE
+
+
+def file_digest(archive, info, name):
+    hasher = hashlib.new(name)
+    with archive.open(info) as handle:
+        for chunk in iter(lambda: handle.read(CHUNK_BYTES), b''):
+            hasher.update(chunk)
+    return hasher.digest()
+
+
+def cdhashes(signature):
+    hashes = set()
+    for slot, (magic, blob) in superblob(signature).items():
+        if magic != CODE_DIRECTORY_MAGIC or (slot != CODE_DIRECTORY_SLOT and slot not in ALTERNATE_DIRECTORY_SLOTS):
+            continue
+        hash_type = code_directory(blob).hash_type
+        if hash_type in HASHES:
+            hashes.add(hashlib.new(HASHES[hash_type][0], blob).digest()[:CDHASH_BYTES])
+    return hashes
+
+
+def nested_code(archive, root, members, path, cdhash):
+    executable = path
+    if path not in members:
+        info = members.get(path + '/Info.plist')
+        if info is None:
+            raise Invalid(f'CodeResources seals nested code {path}, which has no executable')
+        nested = property_list(bounded(archive, root + path + '/Info.plist', MAX_PLIST_BYTES), Invalid, f'{path}/Info.plist is not a property list')
+        name = text(nested, 'CFBundleExecutable')
+        if not name or '/' in name or path + '/' + name not in members:
+            raise Invalid(f'CodeResources seals nested code {path}, which has no executable')
+        executable = path + '/' + name
+    with archive.open(members[executable]) as handle:
+        signature, _ = code_signature(Stream(handle))
+    if signature is None or not isinstance(cdhash, bytes) or cdhash not in cdhashes(signature):
+        raise Invalid(f'nested code {path} does not match the cdhash CodeResources seals')
+
+
+def resource_seal(archive, root, executable, resources):
+    files2 = resources.get('files2')
+    if isinstance(files2, dict):
+        entries, rules, strong = files2, resource_rules(resources.get('rules2')), True
+    else:
+        files = resources.get('files')
+        entries, rules, strong = (files if isinstance(files, dict) else {}), resource_rules(resources.get('rules')), False
+    members = {
+        info.filename[len(root):]: info for info in archive.infolist()
+        if info.filename.startswith(root) and not info.filename.endswith('/')
+    }
+    folders = {name[:index] for name in members for index, character in enumerate(name) if character == '/'}
+    nested = []
+    for path, value in entries.items():
+        entry = {'hash': value} if isinstance(value, bytes) else value
+        if not isinstance(entry, dict) or not path or path.startswith('/') or '..' in path.split('/'):
+            raise Invalid(f'CodeResources entry {path} is malformed')
+        if path not in members and path not in folders:
+            if entry.get('optional') is True:
+                continue
+            raise Invalid(f'CodeResources seals {path}, which is missing')
+        if 'cdhash' in entry:
+            nested.append(path + '/')
+            nested_code(archive, root, members, path, entry['cdhash'])
+            continue
+        info = members.get(path)
+        if info is None:
+            raise Invalid(f'CodeResources seals {path}, which is not a file')
+        if 'symlink' in entry:
+            with archive.open(info) as handle:
+                target = handle.read(MAX_SYMLINK_BYTES + 1)
+            if not symlink(info) or not isinstance(entry['symlink'], str) or target != entry['symlink'].encode():
+                raise Invalid(f'the code signature does not seal this symlink {path}')
+            continue
+        name, sealed = ('sha256', entry.get('hash2')) if strong and 'hash2' in entry else ('sha1', entry.get('hash'))
+        if symlink(info) or not isinstance(sealed, bytes) or file_digest(archive, info, name) != sealed:
+            raise Invalid(f'the code signature does not seal this {path}')
+    exempt = {executable, 'Info.plist', 'embedded.mobileprovision'}
+    for name in members:
+        if name in entries or name in exempt or name.startswith('_CodeSignature/') or name.startswith(tuple(nested)):
+            continue
+        if not omitted(rules, name):
+            raise Invalid(f'{name} is not sealed by CodeResources')
+
+
 def property_list(data, error, reason):
     try:
         value = plistlib.loads(data)
@@ -432,6 +553,10 @@ def inspect(path, directory):
                 bind(code, slots, info_data, info, resources_data)
                 with archive.open(root + executable) as handle:
                     code_pages(Stream(handle), base, code)
+                resource_seal(
+                    archive, root, executable,
+                    property_list(resources_data, Invalid, '_CodeSignature/CodeResources is not a property list'),
+                )
                 leaf = signer(cms, directory_blob, directory)
 
         provision = None

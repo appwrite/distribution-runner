@@ -26,6 +26,11 @@ SWAPPED_IDENTIFIER = 'io.appwrite.distribution.swapped'
 EXTRA_ENTRIES = 50
 TRUNCATED_EXECUTABLE_BYTES = 2000
 CODE_BYTE = 4096 + 64
+CODE_DIRECTORY_MAGIC = b'\xfa\xde\x0c\x02'
+CODE_DIRECTORY_IDENTIFIER = 88
+RESOURCE = '.app/Assets/resource.txt'
+OPTIONAL_RESOURCE = '.app/Assets/optional.txt'
+FRAMEWORK_EXECUTABLE = '.app/Frameworks/Kit.framework/Kit'
 UNREACHABLE_OFFSET = (1 << 64) - 1
 PREFIX = b'JUNK'
 MANIFEST = 'base/manifest/AndroidManifest.xml'
@@ -153,6 +158,20 @@ def archive_mode(mode, source, target):
         write(target, replace(items, executable_name(items), lambda data: data[:CODE_BYTE] + bytes([data[CODE_BYTE] ^ 1]) + data[CODE_BYTE + 1:]))
     elif mode == 'resources':
         write(target, replace(items, application(items, '.app/_CodeSignature/CodeResources'), lambda data: data + b'\n'))
+    elif mode == 'swap-resource':
+        write(target, replace(items, application(items, RESOURCE), lambda data: b'swapped\n'))
+    elif mode in ('drop-resource', 'drop-optional'):
+        name = application(items, RESOURCE if mode == 'drop-resource' else OPTIONAL_RESOURCE)
+        write(target, [(info, data) for info, data in items if info.filename != name])
+    elif mode in ('add-resource', 'add-ds-store'):
+        name = application(items, RESOURCE).replace('resource.txt', 'extra.txt' if mode == 'add-resource' else '.DS_Store')
+        write(target, items + [(zipfile.ZipInfo(name, (2026, 1, 1, 0, 0, 0)), b'added\n')])
+    elif mode == 'nested-cdhash':
+        def rename(data):
+            position = data.index(CODE_DIRECTORY_MAGIC) + CODE_DIRECTORY_IDENTIFIER
+            return data[:position] + bytes([data[position] ^ 1]) + data[position + 1:]
+
+        write(target, replace(items, application(items, FRAMEWORK_EXECUTABLE), rename))
     elif mode == 'truncate-executable':
         write(target, replace(items, executable_name(items), lambda data: data[:TRUNCATED_EXECUTABLE_BYTES]))
     elif mode == 'drop-executable':
