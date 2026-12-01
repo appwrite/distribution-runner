@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import base64
+import bisect
 import datetime
 import hashlib
 import json
@@ -97,7 +98,8 @@ class Rule(NamedTuple):
 
 
 class Work:
-    def __init__(self):
+    def __init__(self, names):
+        self.names = names
         self.matches = 0
 
     def spend(self, count):
@@ -368,6 +370,12 @@ def nested_code(archive, root, members, path, cdhash, depth, work):
             raise Invalid(f'CodeResources seals nested code {path}, which has no executable')
         executable = path + '/' + name
     with archive.open(members[executable]) as handle:
+        head = handle.read(8)
+    if len(head) == 8 and struct.unpack('>I', head[:4])[0] in (FAT_MAGIC, FAT_MAGIC_64):
+        slices = struct.unpack('>I', head[4:])[0]
+        if slices != 1:
+            raise Invalid(f'nested code {path} is a universal binary of {slices} slices, and CodeResources seals only one')
+    with archive.open(members[executable]) as handle:
         signature, base = code_signature(Stream(handle))
     if signature is None or not isinstance(cdhash, bytes):
         raise Invalid(f'nested code {path} does not match the cdhash CodeResources seals')
@@ -388,7 +396,10 @@ def nested_code(archive, root, members, path, cdhash, depth, work):
         resources = {} if resources_data is None else property_list(
             resources_data, Invalid, f'{path}/_CodeSignature/CodeResources is not a property list',
         )
-        resource_seal(archive, bundle, executable[len(path) + 1:], resources, depth + 1, work)
+        try:
+            resource_seal(archive, bundle, executable[len(path) + 1:], resources, depth + 1, work)
+        except Invalid as error:
+            raise Invalid(f'nested code {path}: {error}') from None
 
 
 def resource_seal(archive, root, executable, resources, depth, work):
@@ -398,10 +409,12 @@ def resource_seal(archive, root, executable, resources, depth, work):
     else:
         files = resources.get('files')
         entries, rules, strong = (files if isinstance(files, dict) else {}), resource_rules(resources.get('rules')), False
-    members = {
-        info.filename[len(root):]: info for info in archive.infolist()
-        if info.filename.startswith(root) and not info.filename.endswith('/')
-    }
+    members = {}
+    for name in work.names[bisect.bisect_left(work.names, root):]:
+        if not name.startswith(root):
+            break
+        if not name.endswith('/'):
+            members[name[len(root):]] = archive.getinfo(name)
     folders = {name[:index] for name in members for index, character in enumerate(name) if character == '/'}
     nested = []
     for path, value in entries.items():
@@ -595,7 +608,7 @@ def inspect(path, directory):
                 resource_seal(
                     archive, root, executable,
                     property_list(resources_data, Invalid, '_CodeSignature/CodeResources is not a property list'),
-                    0, Work(),
+                    0, Work(sorted(names)),
                 )
                 leaf = signer(cms, directory_blob, directory)
 

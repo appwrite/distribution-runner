@@ -819,6 +819,18 @@ PYTHON
   assert_missing "$WORKSPACE/output/result.json"
 }
 
+@test 'inspect: an IPA with nested code made universal after signing is rejected with 3' {
+  local ipa=$BATS_TEST_TMPDIR/app.ipa
+  mint "$BATS_TEST_TMPDIR/original.ipa" --team "$TEAM"
+  tamper nested-universal "$BATS_TEST_TMPDIR/original.ipa" "$ipa"
+
+  inspect ipa "$ipa"
+
+  assert_status 3
+  assert_stderr_contains 'nested code Frameworks/Kit.framework is a universal binary of 2 slices, and CodeResources seals only one'
+  assert_missing "$WORKSPACE/output/result.json"
+}
+
 @test 'inspect: an IPA with a file added to a nested framework after signing is rejected with 3' {
   local ipa=$BATS_TEST_TMPDIR/app.ipa
   mint "$BATS_TEST_TMPDIR/original.ipa" --team "$TEAM"
@@ -827,7 +839,7 @@ PYTHON
   inspect ipa "$ipa"
 
   assert_status 3
-  assert_stderr_contains 'extra.txt is not sealed by CodeResources'
+  assert_stderr_contains 'nested code Frameworks/Kit.framework: extra.txt is not sealed by CodeResources'
   assert_missing "$WORKSPACE/output/result.json"
 }
 

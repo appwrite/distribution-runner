@@ -32,6 +32,9 @@ RESOURCE = '.app/Assets/resource.txt'
 OPTIONAL_RESOURCE = '.app/Assets/optional.txt'
 FRAMEWORK_EXECUTABLE = '.app/Frameworks/Kit.framework/Kit'
 FRAMEWORK_CODE_BYTE = 64
+FAT_MAGIC = 0xCAFEBABE
+SLICE_ALIGNMENT = 1 << 14
+SLICE_CPUS = ((0x0100000C, 0), (0x01000007, 3))
 UNREACHABLE_OFFSET = (1 << 64) - 1
 PREFIX = b'JUNK'
 MANIFEST = 'base/manifest/AndroidManifest.xml'
@@ -177,8 +180,20 @@ def archive_mode(mode, source, target):
         write(target, replace(items, application(items, FRAMEWORK_EXECUTABLE), lambda data: (
             data[:FRAMEWORK_CODE_BYTE] + bytes([data[FRAMEWORK_CODE_BYTE] ^ 1]) + data[FRAMEWORK_CODE_BYTE + 1:]
         )))
+    elif mode == 'nested-universal':
+        def universal(thin):
+            span = -(-len(thin) // SLICE_ALIGNMENT) * SLICE_ALIGNMENT
+            offsets = [SLICE_ALIGNMENT + index * span for index in range(len(SLICE_CPUS))]
+            data = bytearray(struct.pack('>II', FAT_MAGIC, len(SLICE_CPUS)))
+            for (cpu, subtype), offset in zip(SLICE_CPUS, offsets):
+                data += struct.pack('>iiIII', cpu, subtype, offset, len(thin), 14)
+            for offset in offsets:
+                data += bytes(offset - len(data)) + thin
+            return bytes(data)
+
+        write(target, replace(items, application(items, FRAMEWORK_EXECUTABLE), universal))
     elif mode == 'nested-add':
-        name = application(items, FRAMEWORK_EXECUTABLE).replace('/Kit', '/extra.txt')
+        name = application(items, FRAMEWORK_EXECUTABLE).rsplit('/', 1)[0] + '/extra.txt'
         write(target, items + [(zipfile.ZipInfo(name, (2026, 1, 1, 0, 0, 0)), b'added\n')])
     elif mode == 'truncate-executable':
         write(target, replace(items, executable_name(items), lambda data: data[:TRUNCATED_EXECUTABLE_BYTES]))
