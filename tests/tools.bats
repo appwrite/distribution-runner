@@ -807,6 +807,30 @@ PYTHON
   assert_missing "$WORKSPACE/output/result.json"
 }
 
+@test 'inspect: an IPA with nested code changed after signing is rejected with 3' {
+  local ipa=$BATS_TEST_TMPDIR/app.ipa
+  mint "$BATS_TEST_TMPDIR/original.ipa" --team "$TEAM"
+  tamper nested-code "$BATS_TEST_TMPDIR/original.ipa" "$ipa"
+
+  inspect ipa "$ipa"
+
+  assert_status 3
+  assert_stderr_contains 'nested code Frameworks/Kit.framework: the code signature does not seal page 0 of the executable'
+  assert_missing "$WORKSPACE/output/result.json"
+}
+
+@test 'inspect: an IPA with a file added to a nested framework after signing is rejected with 3' {
+  local ipa=$BATS_TEST_TMPDIR/app.ipa
+  mint "$BATS_TEST_TMPDIR/original.ipa" --team "$TEAM"
+  tamper nested-add "$BATS_TEST_TMPDIR/original.ipa" "$ipa"
+
+  inspect ipa "$ipa"
+
+  assert_status 3
+  assert_stderr_contains 'extra.txt is not sealed by CodeResources'
+  assert_missing "$WORKSPACE/output/result.json"
+}
+
 @test 'inspect: an IPA with a missing optional resource is reported signed' {
   local ipa=$BATS_TEST_TMPDIR/app.ipa
   mint "$BATS_TEST_TMPDIR/original.ipa" --team "$TEAM"

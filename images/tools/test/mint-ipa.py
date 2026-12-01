@@ -58,6 +58,7 @@ DER_ENTITLEMENTS_DICTIONARY = 0xB0
 
 FRAMEWORK = 'Frameworks/Kit.framework'
 FRAMEWORK_EXECUTABLE = 'Kit'
+FRAMEWORK_RESOURCE = 'kit.txt'
 CDHASH_BYTES = 20
 SYMLINK_MODE = 0o120777
 RESOURCES = {
@@ -233,19 +234,37 @@ def executable(options, directory, leaf, chain, info, resources, granted):
 
 
 def framework(identifier):
-    header = struct.pack('<IiiIIIII', THIN_MAGIC_64, ARM64_CPU_TYPE, ARM64_CPU_SUBTYPE, 0x6, 1, 16, 0, 0)
-    command = struct.pack('<IIII', CODE_SIGNATURE_COMMAND, 16, PAGE_SIZE, SIGNATURE_RESERVED_BYTES)
-    prefix = header + command
-    code = prefix + ARM64_NOP * ((PAGE_SIZE - len(prefix)) // len(ARM64_NOP))
-    directory_blob = code_directory(f'{identifier}.kit', '', True, code, {})
-    signature = superblob([(CODE_DIRECTORY_SLOT, directory_blob)])
     info = plistlib.dumps({
         'CFBundleExecutable': FRAMEWORK_EXECUTABLE,
         'CFBundleIdentifier': f'{identifier}.kit',
         'CFBundlePackageType': 'FMWK',
     }, fmt=plistlib.FMT_BINARY)
+    resource = b'kit\n'
+    resources = plistlib.dumps({
+        'files': {FRAMEWORK_RESOURCE: hashlib.sha1(resource).digest()},
+        'files2': {FRAMEWORK_RESOURCE: {
+            'hash': hashlib.sha1(resource).digest(), 'hash2': hashlib.sha256(resource).digest(),
+        }},
+        'rules': RESOURCE_RULES,
+        'rules2': RESOURCE_RULES,
+    })
+    header = struct.pack('<IiiIIIII', THIN_MAGIC_64, ARM64_CPU_TYPE, ARM64_CPU_SUBTYPE, 0x6, 1, 16, 0, 0)
+    command = struct.pack('<IIII', CODE_SIGNATURE_COMMAND, 16, PAGE_SIZE, SIGNATURE_RESERVED_BYTES)
+    prefix = header + command
+    code = prefix + ARM64_NOP * ((PAGE_SIZE - len(prefix)) // len(ARM64_NOP))
+    directory_blob = code_directory(f'{identifier}.kit', '', True, code, {
+        INFO_SLOT: hashlib.sha256(info).digest(),
+        RESOURCES_SLOT: hashlib.sha256(resources).digest(),
+    })
+    signature = superblob([(CODE_DIRECTORY_SLOT, directory_blob)])
     executable = code + signature + bytes(SIGNATURE_RESERVED_BYTES - len(signature))
-    return info, executable, hashlib.sha256(directory_blob).digest()[:CDHASH_BYTES]
+    files = {
+        'Info.plist': info,
+        FRAMEWORK_EXECUTABLE: executable,
+        FRAMEWORK_RESOURCE: resource,
+        '_CodeSignature/CodeResources': resources,
+    }
+    return files, hashlib.sha256(directory_blob).digest()[:CDHASH_BYTES]
 
 
 def code_resources(files, framework_cdhash):
@@ -356,13 +375,13 @@ def mint(options, directory):
     files = {'Info.plist': info, **RESOURCES}
     if not options.no_profile:
         files['embedded.mobileprovision'] = profile
-    framework_info, framework_executable, framework_cdhash = framework(options.identifier)
+    framework_files, framework_cdhash = framework(options.identifier)
     resources = code_resources(files, framework_cdhash)
     granted = entitlements(options.team, options.identifier)
     files[options.name] = executable(options, directory, leaf, options.ca_cert, info, resources, granted)
     files['_CodeSignature/CodeResources'] = resources
-    files[f'{FRAMEWORK}/Info.plist'] = framework_info
-    files[f'{FRAMEWORK}/{FRAMEWORK_EXECUTABLE}'] = framework_executable
+    for name, content in framework_files.items():
+        files[f'{FRAMEWORK}/{name}'] = content
     executables = {options.name, f'{FRAMEWORK}/{FRAMEWORK_EXECUTABLE}'}
 
     root = f'Payload/{options.name}.app/'

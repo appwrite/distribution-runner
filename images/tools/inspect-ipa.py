@@ -24,6 +24,8 @@ MAX_PLIST_BYTES = 1 << 20
 MAX_PROFILE_BYTES = 1 << 20
 MAX_RESOURCES_BYTES = 16 << 20
 MAX_SYMLINK_BYTES = 4096
+MAX_NESTING = 8
+MAX_RULE_MATCHES = 1 << 22
 MAX_LOAD_COMMANDS_BYTES = 1 << 20
 MAX_SIGNATURE_BYTES = 64 << 20
 CHUNK_BYTES = 1 << 20
@@ -92,6 +94,16 @@ class Rule(NamedTuple):
     pattern: re.Pattern
     weight: float
     omit: bool
+
+
+class Work:
+    def __init__(self):
+        self.matches = 0
+
+    def spend(self, count):
+        self.matches += count
+        if self.matches > MAX_RULE_MATCHES:
+            raise Invalid(f'CodeResources rules need more than {MAX_RULE_MATCHES} pattern matches')
 
 
 class Stream:
@@ -265,12 +277,18 @@ def bind(directory, slots, info_data, info, resources_data):
         raise Invalid(
             f'CodeDirectory identifier {directory.identifier} does not match CFBundleIdentifier {text(info, "CFBundleIdentifier")}',
         )
-    if special_hash(directory, INFO_SLOT) != digest(directory, info_data):
-        raise Invalid('the code signature does not seal this Info.plist')
     if resources_data is None:
         raise Invalid('signature is not ad hoc but the bundle has no _CodeSignature/CodeResources')
-    if special_hash(directory, RESOURCES_SLOT) != digest(directory, resources_data):
-        raise Invalid('the code signature does not seal this _CodeSignature/CodeResources')
+    special_slots(directory, slots, info_data, resources_data)
+
+
+def special_slots(directory, slots, info_data, resources_data):
+    if directory.hash_type not in HASHES or HASHES[directory.hash_type][1] != directory.hash_size:
+        raise Invalid(f'CodeDirectory hash type {directory.hash_type} with size {directory.hash_size} is not supported')
+    for slot, data, name in ((INFO_SLOT, info_data, 'Info.plist'), (RESOURCES_SLOT, resources_data, '_CodeSignature/CodeResources')):
+        sealed = special_hash(directory, slot)
+        if (data is None and sealed is not None) or (data is not None and sealed != digest(directory, data)):
+            raise Invalid(f'the code signature does not seal this {name}')
     for slot, magic, name in (
         (REQUIREMENTS_SLOT, REQUIREMENTS_MAGIC, 'requirements'),
         (ENTITLEMENTS_SLOT, ENTITLEMENTS_MAGIC, 'entitlements'),
@@ -306,7 +324,8 @@ def resource_rules(value):
     return parsed
 
 
-def omitted(rules, path):
+def omitted(rules, path, work):
+    work.spend(len(rules))
     matching = [rule for rule in rules if rule.pattern.search(path)]
     best = max(matching, key=lambda rule: (rule.weight, rule.omit), default=None)
     return best is not None and best.omit
@@ -324,45 +343,55 @@ def file_digest(archive, info, name):
     return hasher.digest()
 
 
-def cdhashes(signature):
-    hashes = set()
-    for slot, (magic, blob) in superblob(signature).items():
+def matching_directory(slots, cdhash):
+    for slot, (magic, blob) in slots.items():
         if magic != CODE_DIRECTORY_MAGIC or (slot != CODE_DIRECTORY_SLOT and slot not in ALTERNATE_DIRECTORY_SLOTS):
             continue
         code = code_directory(blob)
-        if code.hash_type in HASHES and HASHES[code.hash_type][1] == code.hash_size:
-            hashes.add(hashlib.new(HASHES[code.hash_type][0], blob).digest()[:CDHASH_BYTES])
-    return hashes
+        if code.hash_type not in HASHES or HASHES[code.hash_type][1] != code.hash_size:
+            continue
+        if hashlib.new(HASHES[code.hash_type][0], blob).digest()[:CDHASH_BYTES] == cdhash:
+            return code
+    return None
 
 
-def nested_code(archive, root, members, path, cdhash):
-    executable = path
+def nested_code(archive, root, members, path, cdhash, depth, work):
+    if depth >= MAX_NESTING:
+        raise Invalid(f'nested code {path} is nested more than {MAX_NESTING} levels deep')
+    executable, info_data, bundle = path, None, root + path + '/'
     if path not in members:
-        info = members.get(path + '/Info.plist')
-        if info is None:
+        if path + '/Info.plist' not in members:
             raise Invalid(f'CodeResources seals nested code {path}, which has no executable')
-        try:
-            data = bounded(archive, root + path + '/Info.plist', MAX_PLIST_BYTES)
-        except Malformed:
-            data = b''
-        nested = property_list(data, Invalid, f'{path}/Info.plist is not a property list')
-        name = text(nested, 'CFBundleExecutable')
+        info_data = bounded(archive, bundle + 'Info.plist', MAX_PLIST_BYTES)
+        name = text(property_list(info_data, Malformed, f'{path}/Info.plist is not a property list'), 'CFBundleExecutable')
         if not name or '/' in name or path + '/' + name not in members:
             raise Invalid(f'CodeResources seals nested code {path}, which has no executable')
         executable = path + '/' + name
-    mismatch = Invalid(f'nested code {path} does not match the cdhash CodeResources seals')
-    if not isinstance(cdhash, bytes):
-        raise mismatch
+    with archive.open(members[executable]) as handle:
+        signature, base = code_signature(Stream(handle))
+    if signature is None or not isinstance(cdhash, bytes):
+        raise Invalid(f'nested code {path} does not match the cdhash CodeResources seals')
+    slots = superblob(signature)
+    code = matching_directory(slots, cdhash)
+    if code is None:
+        raise Invalid(f'nested code {path} does not match the cdhash CodeResources seals')
+    resources_data = None
+    if info_data is not None and path + '/_CodeSignature/CodeResources' in members:
+        resources_data = bounded(archive, bundle + '_CodeSignature/CodeResources', MAX_RESOURCES_BYTES)
     try:
         with archive.open(members[executable]) as handle:
-            signature, _ = code_signature(Stream(handle))
-        if signature is None or cdhash not in cdhashes(signature):
-            raise mismatch
-    except (Malformed, Invalid):
-        raise mismatch from None
+            code_pages(Stream(handle), base, code)
+        special_slots(code, slots, info_data, resources_data)
+    except Invalid as error:
+        raise Invalid(f'nested code {path}: {error}') from None
+    if info_data is not None:
+        resources = {} if resources_data is None else property_list(
+            resources_data, Invalid, f'{path}/_CodeSignature/CodeResources is not a property list',
+        )
+        resource_seal(archive, bundle, executable[len(path) + 1:], resources, depth + 1, work)
 
 
-def resource_seal(archive, root, executable, resources):
+def resource_seal(archive, root, executable, resources, depth, work):
     files2 = resources.get('files2')
     if isinstance(files2, dict):
         entries, rules, strong = files2, resource_rules(resources.get('rules2')), True
@@ -385,7 +414,7 @@ def resource_seal(archive, root, executable, resources):
             raise Invalid(f'CodeResources seals {path}, which is missing')
         if 'cdhash' in entry:
             nested.append(path + '/')
-            nested_code(archive, root, members, path, entry['cdhash'])
+            nested_code(archive, root, members, path, entry['cdhash'], depth, work)
             continue
         info = members.get(path)
         if info is None:
@@ -403,7 +432,7 @@ def resource_seal(archive, root, executable, resources):
     for name in members:
         if name in entries or name in exempt or name.startswith('_CodeSignature/') or name.startswith(tuple(nested)):
             continue
-        if not omitted(rules, name):
+        if not omitted(rules, name, work):
             raise Invalid(f'{name} is not sealed by CodeResources')
 
 
@@ -566,6 +595,7 @@ def inspect(path, directory):
                 resource_seal(
                     archive, root, executable,
                     property_list(resources_data, Invalid, '_CodeSignature/CodeResources is not a property list'),
+                    0, Work(),
                 )
                 leaf = signer(cms, directory_blob, directory)
 

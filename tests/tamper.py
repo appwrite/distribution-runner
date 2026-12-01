@@ -31,6 +31,7 @@ CODE_DIRECTORY_IDENTIFIER = 88
 RESOURCE = '.app/Assets/resource.txt'
 OPTIONAL_RESOURCE = '.app/Assets/optional.txt'
 FRAMEWORK_EXECUTABLE = '.app/Frameworks/Kit.framework/Kit'
+FRAMEWORK_CODE_BYTE = 64
 UNREACHABLE_OFFSET = (1 << 64) - 1
 PREFIX = b'JUNK'
 MANIFEST = 'base/manifest/AndroidManifest.xml'
@@ -172,6 +173,13 @@ def archive_mode(mode, source, target):
             return data[:position] + bytes([data[position] ^ 1]) + data[position + 1:]
 
         write(target, replace(items, application(items, FRAMEWORK_EXECUTABLE), rename))
+    elif mode == 'nested-code':
+        write(target, replace(items, application(items, FRAMEWORK_EXECUTABLE), lambda data: (
+            data[:FRAMEWORK_CODE_BYTE] + bytes([data[FRAMEWORK_CODE_BYTE] ^ 1]) + data[FRAMEWORK_CODE_BYTE + 1:]
+        )))
+    elif mode == 'nested-add':
+        name = application(items, FRAMEWORK_EXECUTABLE).replace('/Kit', '/extra.txt')
+        write(target, items + [(zipfile.ZipInfo(name, (2026, 1, 1, 0, 0, 0)), b'added\n')])
     elif mode == 'truncate-executable':
         write(target, replace(items, executable_name(items), lambda data: data[:TRUNCATED_EXECUTABLE_BYTES]))
     elif mode == 'drop-executable':
