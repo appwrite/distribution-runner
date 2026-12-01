@@ -329,9 +329,9 @@ def cdhashes(signature):
     for slot, (magic, blob) in superblob(signature).items():
         if magic != CODE_DIRECTORY_MAGIC or (slot != CODE_DIRECTORY_SLOT and slot not in ALTERNATE_DIRECTORY_SLOTS):
             continue
-        hash_type = code_directory(blob).hash_type
-        if hash_type in HASHES:
-            hashes.add(hashlib.new(HASHES[hash_type][0], blob).digest()[:CDHASH_BYTES])
+        code = code_directory(blob)
+        if code.hash_type in HASHES and HASHES[code.hash_type][1] == code.hash_size:
+            hashes.add(hashlib.new(HASHES[code.hash_type][0], blob).digest()[:CDHASH_BYTES])
     return hashes
 
 
@@ -341,15 +341,25 @@ def nested_code(archive, root, members, path, cdhash):
         info = members.get(path + '/Info.plist')
         if info is None:
             raise Invalid(f'CodeResources seals nested code {path}, which has no executable')
-        nested = property_list(bounded(archive, root + path + '/Info.plist', MAX_PLIST_BYTES), Invalid, f'{path}/Info.plist is not a property list')
+        try:
+            data = bounded(archive, root + path + '/Info.plist', MAX_PLIST_BYTES)
+        except Malformed:
+            data = b''
+        nested = property_list(data, Invalid, f'{path}/Info.plist is not a property list')
         name = text(nested, 'CFBundleExecutable')
         if not name or '/' in name or path + '/' + name not in members:
             raise Invalid(f'CodeResources seals nested code {path}, which has no executable')
         executable = path + '/' + name
-    with archive.open(members[executable]) as handle:
-        signature, _ = code_signature(Stream(handle))
-    if signature is None or not isinstance(cdhash, bytes) or cdhash not in cdhashes(signature):
-        raise Invalid(f'nested code {path} does not match the cdhash CodeResources seals')
+    mismatch = Invalid(f'nested code {path} does not match the cdhash CodeResources seals')
+    if not isinstance(cdhash, bytes):
+        raise mismatch
+    try:
+        with archive.open(members[executable]) as handle:
+            signature, _ = code_signature(Stream(handle))
+        if signature is None or cdhash not in cdhashes(signature):
+            raise mismatch
+    except (Malformed, Invalid):
+        raise mismatch from None
 
 
 def resource_seal(archive, root, executable, resources):
